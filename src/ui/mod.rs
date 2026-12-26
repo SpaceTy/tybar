@@ -1,6 +1,8 @@
+pub mod battery_window;
 pub mod power_window;
 pub mod device_row;
 pub mod hardware_window;
+pub mod language_window;
 pub mod sound_window;
 pub mod time_window;
 pub mod updates_window;
@@ -280,7 +282,10 @@ pub fn wrap_widget_animation_with_corners(
                     })
                     .into_any_element();
             }
-            SwipeState::Idle | SwipeState::Closing(_) => {}
+            SwipeState::Idle => {}
+            SwipeState::Closing(_) => {
+                clear_swipe_state();
+            }
         }
     }
 

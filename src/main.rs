@@ -1,8 +1,10 @@
 mod assets;
 mod audio;
+mod battery;
 mod bluetooth;
 mod brightness;
 mod config;
+mod language;
 mod topbar;
 mod tray;
 mod ui;
@@ -217,6 +219,151 @@ pub fn build_bluetooth_window_options(
             focus: true,
             show: true,
             is_resizable: true,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn build_language_window_options(
+    cx: &App,
+    left_margin: f32,
+    flush_left: bool,
+    layout_count: usize,
+) -> (WindowOptions, f32) {
+    let fillet_extra = if flush_left { 36.0 } else { 72.0 };
+    let width = px(crate::ui::language_window::language_widget_width(layout_count) + fillet_extra);
+    let max_height = cx
+        .primary_display()
+        .map(|d| (d.bounds().size.height.as_f32() - 48.0).max(160.0))
+        .unwrap_or(500.0);
+    let height_f32 = crate::ui::language_window::language_widget_height(layout_count, max_height);
+    let height = px(height_f32);
+    let window_size = Size { width, height };
+    let app_id = Some("com.languagewidget".to_string());
+
+    let options = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "language-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::LEFT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(0.), px(0.), px(0.), px(left_margin.max(0.0)))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = if let Some(display) = display {
+            let bounds = display.bounds();
+            point(
+                bounds.origin.x + px(left_margin.max(0.0)),
+                bounds.origin.y + px(36.0),
+            )
+        } else {
+            point(px(left_margin.max(0.0)), px(36.0))
+        };
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: true,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    };
+
+    (options, height_f32)
+}
+
+pub fn build_battery_window_options(
+    cx: &App,
+    right_margin_override: Option<f32>,
+    flush_right: bool,
+) -> WindowOptions {
+    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
+    let width = px(crate::ui::battery_window::BATTERY_WIDGET_WIDTH + fillet_extra);
+    let height = px(crate::ui::battery_window::BATTERY_WIDGET_HEIGHT.round());
+    let window_size = Size { width, height };
+    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
+    let app_id = Some("com.batterywidget".to_string());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "battery-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::RIGHT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = match display {
+            Some(display) => {
+                let bounds = display.visible_bounds();
+                point(
+                    bounds.right() - width - px(right_margin),
+                    bounds.top() + px(top_margin),
+                )
+            }
+            None => point(px(right_margin), px(top_margin)),
+        };
+
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: false,
             inactive_frame_interval: None,
             ..Default::default()
         }
@@ -689,6 +836,16 @@ pub fn build_wifi_window_options(
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("switch-layout") {
+        let forward = match args.get(1).map(String::as_str) {
+            Some("prev") | Some("previous") => false,
+            _ => true,
+        };
+        let _ = language::switch_layout_skipping_blocked(forward);
+        return;
+    }
+
     let total_start = Instant::now();
     println!("[SPEED] tybar main() started");
 

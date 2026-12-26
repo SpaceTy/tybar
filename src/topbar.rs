@@ -17,6 +17,8 @@ use serde::Serialize;
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
 use crate::tray::{TrayItem, TrayMenu, TrayService};
+use crate::ui::battery_window::{BatteryWidget, BATTERY_WIDGET_WIDTH};
+use crate::ui::language_window::{language_widget_width, LanguageWidget};
 use crate::ui::power_window::{PowerWidget, POWER_WIDGET_WIDTH};
 use crate::ui::sound_window::{SoundWidget, SOUND_WIDGET_WIDTH};
 use crate::ui::hardware_window::{
@@ -35,6 +37,22 @@ use crate::wifi::WifiService;
 
 const BAR_HEIGHT: f32 = 28.0;
 const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
+
+/// Single source of truth for popup widgets that participate in topbar
+/// swipe-down opening and pill-bounds tracking. When adding a new popup widget,
+/// add its module id here and wire its window handle into `notify_swipe_widget`,
+/// `close_swipe_widget`, and the `match target` dispatch below.
+const SWIPEABLE_WIDGETS: &[&str] = &[
+    "language",
+    "network",
+    "bluetooth",
+    "hardware",
+    "clock",
+    "updates",
+    "audio",
+    "battery",
+    "exit",
+];
 
 fn log_input(msg: &str) {
     use std::io::Write;
@@ -101,6 +119,8 @@ pub struct TopBar {
     prev_cpu: Option<(u64, u64)>,
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
+    battery_window: Option<WindowHandle<BatteryWidget>>,
+    language_window: Option<WindowHandle<LanguageWidget>>,
     power_window: Option<WindowHandle<PowerWidget>>,
     sound_window: Option<WindowHandle<SoundWidget>>,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
@@ -145,6 +165,8 @@ impl TopBar {
             prev_cpu: read_cpu_times(),
             hovered: None,
             bt_window: None,
+            battery_window: None,
+            language_window: None,
             power_window: None,
             sound_window: None,
             updates_window: None,
@@ -167,7 +189,7 @@ impl TopBar {
 
         // Instant niri keyboard layout updates via event-stream
         {
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, usize)>();
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
                 let mut child = match niri_cmd()
@@ -206,7 +228,7 @@ impl TopBar {
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0) as usize;
                         if let Some(name) = names.get(idx) {
-                            if tx.unbounded_send(layout_name_to_flag(name)).is_err() {
+                            if tx.unbounded_send((layout_name_to_flag(name), idx)).is_err() {
                                 break;
                             }
                         }
@@ -215,8 +237,24 @@ impl TopBar {
                         .and_then(|v| v.get("idx"))
                         .and_then(|v| v.as_u64())
                     {
-                        if let Some(name) = names.get(idx as usize) {
-                            if tx.unbounded_send(layout_name_to_flag(name)).is_err() {
+                        let idx = idx as usize;
+                        if let Some(name) = names.get(idx) {
+                            let blocked = crate::language::load_blocked_languages();
+                            if blocked.contains(name) {
+                                let state = crate::language::KeyboardLayoutState {
+                                    names: names.clone(),
+                                    current_idx: idx,
+                                };
+                                if let Some(next_idx) =
+                                    crate::language::find_next_unblocked(&state, &blocked, true)
+                                {
+                                    if next_idx != idx {
+                                        crate::language::switch_to_layout_index(next_idx);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if tx.unbounded_send((layout_name_to_flag(name), idx)).is_err() {
                                 break;
                             }
                         }
@@ -227,12 +265,22 @@ impl TopBar {
 
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
-                while let Some(flag) = rx.next().await {
+                while let Some((flag, idx)) = rx.next().await {
                     let ok = this
                         .update(cx, |this, cx| {
                             if this.state.language != flag {
                                 this.state.language = flag;
                                 cx.notify();
+                            }
+                            if let Some(handle) = &this.language_window {
+                                if handle
+                                    .update(cx, |w, _, cx| {
+                                        w.set_current_idx(idx, cx);
+                                    })
+                                    .is_err()
+                                {
+                                    this.language_window = None;
+                                }
                             }
                         })
                         .is_ok();
@@ -425,6 +473,20 @@ impl TopBar {
         })
         .detach();
 
+        // Battery history poll (60s, immediate first sample)
+        cx.spawn(async move |_this, cx| loop {
+            cx.background_executor()
+                .spawn(async move {
+                    let (pct, _, _) = read_battery();
+                    crate::battery::append_sample(pct);
+                })
+                .await;
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+        })
+        .detach();
+
         // Updates poll (60s)
         cx.spawn(async move |this, cx| loop {
             let count = cx
@@ -491,6 +553,22 @@ impl TopBar {
                     self.updates_window = None;
                 }
             }
+            "battery" => {
+                if let Some(h) = &self.battery_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.battery_window = None;
+                }
+            }
+            "language" => {
+                if let Some(h) = &self.language_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.language_window = None;
+                }
+            }
             "exit" => {
                 if let Some(h) = &self.power_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
@@ -536,6 +614,16 @@ impl TopBar {
             }
             "updates" => {
                 if let Some(h) = self.updates_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "battery" => {
+                if let Some(h) = self.battery_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "language" => {
+                if let Some(h) = self.language_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
@@ -638,6 +726,91 @@ impl TopBar {
             disk_pct: self.state.disk_pct,
             power_watts: self.state.power_watts.clone(),
         }
+    }
+
+    fn toggle_language_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.language_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let state = crate::language::read_keyboard_layouts();
+        let (layouts, current_idx) = match state {
+            Some(s) => (s.names, s.current_idx),
+            None => (Vec::new(), 0),
+        };
+        let pos = self.record_position("language", event);
+        let raw_left_margin = pos.click_x - (language_widget_width(layouts.len()) + 72.0) / 2.0;
+        let flush_left = raw_left_margin <= 0.0;
+        let left_margin = raw_left_margin.max(0.0).round();
+        let blocked = crate::language::load_blocked_languages();
+        let (options, widget_height) =
+            crate::build_language_window_options(cx, left_margin, flush_left, layouts.len());
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| {
+                LanguageWidget::new(
+                    window,
+                    cx,
+                    layouts,
+                    current_idx,
+                    blocked,
+                    widget_height,
+                    flush_left,
+                )
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.language_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_battery_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.battery_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("battery", event);
+        let raw_right_margin = pos.right_distance - (BATTERY_WIDGET_WIDTH + 72.0) / 2.0;
+        let flush_right = raw_right_margin <= 0.0;
+        let right_margin = raw_right_margin.max(0.0).round();
+        let options = crate::build_battery_window_options(cx, Some(right_margin), flush_right);
+        let samples = crate::battery::load_last_24h();
+        let pct = self.state.battery_pct;
+        let charging = self.state.battery_charging;
+        let plugged = self.state.battery_plugged;
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| {
+                BatteryWidget::new(window, cx, samples, pct, charging, plugged, flush_right)
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.battery_window = Some(handle);
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_hardware_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -1075,10 +1248,7 @@ impl TopBar {
             el = el.child(label_str);
         }
 
-        if matches!(
-            id,
-            "network" | "bluetooth" | "hardware" | "clock" | "updates" | "audio" | "exit"
-        ) {
+        if SWIPEABLE_WIDGETS.contains(&id) {
             let pill_bounds = self.pill_bounds.clone();
             el = el.relative().child(
                 div().absolute().inset_0().child(
@@ -1202,15 +1372,8 @@ impl Render for TopBar {
             .module_pill("language", None, s.language.clone(), 14.0, cx)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("language", event);
-                    let mut cmd = niri_cmd();
-                    let _ = cmd
-                        .args(["msg", "action", "switch-layout", "next"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                cx.listener(|this, event, _, cx| {
+                    this.toggle_language_widget(event, cx);
                 }),
             );
 
@@ -1507,7 +1670,13 @@ impl Render for TopBar {
                 14.0,
                 cx,
             )
-            .gap(px(10.));
+            .gap(px(10.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _window, cx| {
+                    this.toggle_battery_widget(event, cx);
+                }),
+            );
 
         // Right: group/hardware (left-click widget, right-click inline drawer to the left of the icon)
         let hw_hovered = self.hovered.as_deref() == Some("hardware");
@@ -1799,18 +1968,9 @@ impl Render for TopBar {
                     return;
                 }
 
-                let candidates = [
-                    "network",
-                    "bluetooth",
-                    "hardware",
-                    "clock",
-                    "updates",
-                    "audio",
-                    "exit",
-                ];
                 let closest = {
                     let bounds_map = this.pill_bounds.lock().ok();
-                    candidates
+                    SWIPEABLE_WIDGETS
                         .iter()
                         .filter_map(|name| {
                             let center_x = bounds_map
@@ -1838,6 +1998,11 @@ impl Render for TopBar {
                     first_mouse: false,
                 };
                 match target {
+                    "language" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_language_widget(&synth_event, cx);
+                        }
+                    }
                     "network" => {
                         if !this.notify_swipe_widget(target, cx) {
                             this.toggle_wifi_widget(&synth_event, event_window, cx);
@@ -1861,6 +2026,11 @@ impl Render for TopBar {
                     "updates" => {
                         if !this.notify_swipe_widget(target, cx) {
                             this.toggle_updates_widget(&synth_event, cx);
+                        }
+                    }
+                    "battery" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_battery_widget(&synth_event, cx);
                         }
                     }
                     "exit" => {
