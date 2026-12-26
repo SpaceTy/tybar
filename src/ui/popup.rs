@@ -211,6 +211,8 @@ pub struct PopupLifecycle {
     was_active: bool,
     close_on_unfocus: bool,
     close_started: Option<Instant>,
+    preparing: bool,
+    hidden: Option<std::rc::Rc<std::cell::Cell<bool>>>,
 }
 
 impl PopupLifecycle {
@@ -223,7 +225,61 @@ impl PopupLifecycle {
             was_active: window.is_window_active(),
             close_on_unfocus: true,
             close_started: None,
+            preparing: false,
+            hidden: None,
         }
+    }
+
+    /// GPUI lays out the root before Wayland configures the surface. Paint the
+    /// content transparently through the first presentation, then mount the
+    /// animation on the following frame so setup cannot consume its duration.
+    pub fn prepare_open<V: 'static>(
+        &mut self,
+        window: &Window,
+        cx: &Context<V>,
+        popup: fn(&mut V) -> &mut Self,
+    ) {
+        if !matches!(super::get_swipe_state(), super::SwipeState::Idle) {
+            return;
+        }
+        self.preparing = true;
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, _| {
+            // Let the compositor acknowledge the first buffer before starting.
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        let state = popup(view);
+                        state.preparing = false;
+                        if !state.is_closing() {
+                            cx.notify();
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    /// Populate the atlas and prepare a fresh unmapped surface before the
+    /// launcher becomes available. Do not steal focus during startup.
+    pub fn prewarm(window: &Window, ready: futures::channel::oneshot::Sender<()>) {
+        window.set_input_region(Some(&[]));
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, _| {
+                    if window.set_layer_popup_visible(false) {
+                        let _ = ready.send(());
+                    } else {
+                        window.remove_window();
+                    }
+                });
+            });
+        });
+    }
+
+    pub fn retained(mut self, hidden: bool) -> Self {
+        self.hidden = Some(std::rc::Rc::new(std::cell::Cell::new(hidden)));
+        self
     }
 
     pub fn with_close_on_unfocus(mut self, close_on_unfocus: bool) -> Self {
@@ -235,8 +291,12 @@ impl PopupLifecycle {
         self.close_on_unfocus = value;
     }
 
+    pub fn is_hidden(&self) -> bool {
+        self.hidden.as_ref().is_some_and(|hidden| hidden.get())
+    }
+
     pub fn is_closing(&self) -> bool {
-        self.close_started.is_some()
+        self.close_started.is_some() || self.is_hidden()
     }
 
     pub fn ignore_swipe(&mut self) {
@@ -260,7 +320,7 @@ impl PopupLifecycle {
 
     /// Subscribes to window activation changes so the popup closes smoothly when
     /// focus leaves (while tolerating brief focus blips during an active mouse click).
-    pub fn observe_activation<T: 'static>(
+    pub fn observe_activation<T: 'static + gpui::Render>(
         window: &mut Window,
         cx: &mut Context<T>,
         get_popup: fn(&mut T) -> &mut PopupLifecycle,
@@ -307,18 +367,36 @@ impl PopupLifecycle {
         })
     }
 
-    /// Starts the cubic ease-in-out close animation and removes the window when complete.
-    pub fn start_close<T: 'static>(&mut self, window: &mut Window, cx: &mut Context<T>) {
-        if self.close_started.is_some() {
+    /// Close normally, or clear a retained surface and release all input.
+    pub fn start_close<T: 'static + gpui::Render>(&mut self, window: &mut Window, cx: &mut Context<T>) {
+        if self.is_closing() {
             return;
         }
         self.close_started = Some(Instant::now());
+        let hidden = self.hidden.clone();
+        let finish = move |window: &mut Window, cx: &mut Context<T>| {
+            if let Some(hidden) = hidden {
+                if window.set_layer_popup_visible(false) {
+                    hidden.set(true);
+                    cx.notify();
+                    return;
+                }
+            }
+            window.remove_window();
+        };
+        if self.preparing {
+            finish(window, cx);
+            return;
+        }
         cx.notify();
-
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             cx.background_executor().timer(WIDGET_CLOSE_DURATION).await;
-            let _ = cx.update(|window, _| {
-                window.remove_window();
+            // A rapid reopen replaces the root. Its predecessor must never
+            // hide the new session when this close deadline expires.
+            let _ = view.update_in(cx, |_, window, cx| {
+                if window.root::<T>().flatten().is_some_and(|root| root.entity_id() == cx.entity_id()) {
+                    finish(window, cx);
+                }
             });
         })
         .detach();
@@ -331,7 +409,7 @@ impl PopupLifecycle {
     }
 
     /// Updates live 1:1 swipe-up-to-close tracking; notifies `cx` if the gesture is active.
-    pub fn on_pointer_move<T: 'static>(
+    pub fn on_pointer_move<T: 'static + gpui::Render>(
         &self,
         event: &MouseMoveEvent,
         widget_height: f32,
@@ -350,7 +428,7 @@ impl PopupLifecycle {
     }
 
     /// Completes a swipe-up gesture on `on_mouse_up` or `on_mouse_up_out`.
-    pub fn on_pointer_up<T: 'static>(
+    pub fn on_pointer_up<T: 'static + gpui::Render>(
         &mut self,
         y: f32,
         window: &mut Window,
@@ -375,7 +453,7 @@ impl PopupLifecycle {
 
     /// Attaches all four required swipe-up-to-close pointer handlers (`on_mouse_down`,
     /// `on_mouse_move`, `on_mouse_up`, `on_mouse_up_out`) to a popup's root body element.
-    pub fn attach_swipe_handlers<T: 'static>(
+    pub fn attach_swipe_handlers<T: 'static + gpui::Render>(
         el: gpui::Stateful<gpui::Div>,
         cx: &mut Context<T>,
         get_popup: fn(&mut T) -> &mut PopupLifecycle,
@@ -412,6 +490,18 @@ impl PopupLifecycle {
         height: f32,
         body: impl IntoElement,
     ) -> impl IntoElement {
+        if self.is_hidden() || (self.preparing
+            && !self.is_closing()
+            && matches!(super::get_swipe_state(), super::SwipeState::Idle))
+        {
+            return div()
+                .size_full()
+                .when(self.corners.show_left(), |el| el.pl(px(CORNER_FILLET_SIZE)))
+                .when(self.corners.show_right(), |el| el.pr(px(CORNER_FILLET_SIZE)))
+                .opacity(0.)
+                .child(body)
+                .into_any_element();
+        }
         wrap_widget_animation_with_popup_corners(
             base_id,
             self.close_started.is_some(),
@@ -419,6 +509,7 @@ impl PopupLifecycle {
             self.corners,
             body,
         )
+        .into_any_element()
     }
 }
 

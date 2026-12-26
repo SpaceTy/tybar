@@ -46,6 +46,12 @@ fn pop_word(s: &mut String) {
     }
 }
 
+pub enum LauncherStart {
+    Prewarm(futures::channel::oneshot::Sender<()>),
+    Cold,
+    Reopen,
+}
+
 pub struct LauncherWidget {
     results: Vec<Arc<AppEntry>>,
     query: String,
@@ -63,10 +69,13 @@ impl LauncherWidget {
         window: &mut Window,
         cx: &mut Context<Self>,
         results: Vec<Arc<AppEntry>>,
-        _widget_height: f32,
+        start: LauncherStart,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
+        let hidden = matches!(start, LauncherStart::Prewarm(_));
+        if !hidden {
+            window.focus(&focus_handle, cx);
+        }
 
         let mut this = Self {
             results,
@@ -76,10 +85,18 @@ impl LauncherWidget {
             focus_handle,
             cursor_visible: true,
             last_typed: Instant::now(),
-            popup: PopupLifecycle::new(window, PopupCorners::Both),
+            popup: PopupLifecycle::new(window, PopupCorners::Both).retained(hidden),
             _subscriptions: Vec::new(),
         };
 
+        match start {
+            LauncherStart::Prewarm(ready) => {
+                PopupLifecycle::prewarm(window, ready);
+                return this;
+            }
+            LauncherStart::Cold => this.popup.prepare_open(window, cx, |w| &mut w.popup),
+            LauncherStart::Reopen => {}
+        }
         this._subscriptions
             .push(PopupLifecycle::observe_activation(window, cx, |w| {
                 &mut w.popup
@@ -116,6 +133,10 @@ impl LauncherWidget {
         this
     }
 
+    pub fn is_open(&self) -> bool {
+        !self.popup.is_closing()
+    }
+
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.popup.start_close(window, cx);
     }
@@ -139,7 +160,7 @@ impl LauncherWidget {
         cx.spawn(async move |this, cx| {
             let results = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.query_seq == seq {
+                if this.query_seq == seq && this.is_open() {
                     this.results = results;
                     this.selected_idx = 0;
                     cx.notify();

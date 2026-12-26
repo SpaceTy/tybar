@@ -416,6 +416,20 @@ pub fn build_wifi_window_options(
     )
 }
 
+pub fn ipc_socket_path() -> std::path::PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    dir.join("tybar.sock")
+}
+
+fn send_ipc_command(cmd: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut stream = std::os::unix::net::UnixStream::connect(ipc_socket_path())?;
+    writeln!(stream, "{cmd}")?;
+    stream.flush()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("switch-layout") {
@@ -424,6 +438,16 @@ fn main() {
             _ => true,
         };
         let _ = language::switch_layout_skipping_blocked(forward);
+        return;
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("launcher") | Some("toggle-launcher")
+    ) {
+        if let Err(e) = send_ipc_command("toggle-launcher") {
+            eprintln!("Failed to send launcher command to tybar: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 

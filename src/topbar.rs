@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::tray::{TrayItem, TrayMenu, TrayService};
 use crate::ui::battery_window::{BatteryWidget, BATTERY_WIDGET_WIDTH};
 use crate::ui::language_window::{language_widget_width, LanguageWidget};
-use crate::ui::launcher_window::LauncherWidget;
+use crate::ui::launcher_window::{LauncherStart, LauncherWidget};
 use crate::ui::power_window::{PowerWidget, POWER_WIDGET_WIDTH};
 use crate::ui::sound_window::{SoundWidget, SOUND_WIDGET_WIDTH};
 use crate::ui::hardware_window::{
@@ -164,6 +164,7 @@ pub struct TopBar {
     battery_window: Option<WindowHandle<BatteryWidget>>,
     language_window: Option<WindowHandle<LanguageWidget>>,
     launcher_window: Option<WindowHandle<LauncherWidget>>,
+    launcher_pending_toggle: Option<bool>,
     launcher_apps: Vec<Arc<crate::launcher::AppEntry>>,
     keyboard_layouts: Vec<String>,
     keyboard_layout_idx: usize,
@@ -223,6 +224,7 @@ impl TopBar {
             language_window: None,
             launcher_window: None,
             launcher_apps: Vec::new(),
+            launcher_pending_toggle: None,
             keyboard_layouts: Vec::new(),
             keyboard_layout_idx: 0,
             power_window: None,
@@ -245,6 +247,23 @@ impl TopBar {
             swipe_suppressed_click: false,
             config,
         };
+
+        // Populate the first launcher frame before the first hotkey press.
+        let initial_apps = cx.background_executor().spawn(async {
+            crate::launcher::load_applications().into_iter().map(Arc::new).collect()
+        });
+        cx.spawn(async move |this, cx| {
+            let apps = initial_apps.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.launcher_apps.is_empty() {
+                    this.launcher_apps = apps;
+                }
+                if this.launcher_window.is_none() && this.launcher_pending_toggle.is_none() {
+                    this.create_launcher(true, cx);
+                }
+            });
+        })
+        .detach();
 
         // Instant niri keyboard layout and workspace updates directly over the Niri Unix socket
         // (zero subprocesses, in-memory workspace state updates).
@@ -473,6 +492,53 @@ impl TopBar {
                                     this.state.workspaces = workspaces;
                                     cx.notify();
                                 }
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Listen on a local Unix socket so external hotkeys (e.g. niri) can ask tybar to toggle popups.
+        {
+            let (ipc_tx, mut ipc_rx) = futures::channel::mpsc::unbounded::<String>();
+            let _ = std::thread::Builder::new()
+                .name("tybar-ipc".to_string())
+                .spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    use std::os::unix::net::UnixListener;
+
+                    let path = crate::ipc_socket_path();
+                    let _ = std::fs::remove_file(&path);
+                    let listener = match UnixListener::bind(&path) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("Failed to bind tybar IPC socket at {}: {e}", path.display());
+                            return;
+                        }
+                    };
+                    for stream in listener.incoming().flatten() {
+                        let reader = BufReader::new(stream);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let cmd = line.trim();
+                            if !cmd.is_empty() && ipc_tx.unbounded_send(cmd.to_string()).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while let Some(cmd) = ipc_rx.next().await {
+                    let ok = this
+                        .update(cx, |this, cx| {
+                            if cmd == "toggle-launcher" || cmd == "launcher" {
+                                this.toggle_launcher_widget(cx);
                             }
                         })
                         .is_ok();
@@ -861,11 +927,13 @@ impl TopBar {
                 }
             }
             PopupKind::AppMenu => {
-                if let Some(h) = &self.launcher_window {
-                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
-                        return true;
-                    }
-                    self.launcher_window = None;
+                if let Some(h) = self.launcher_window {
+                    return h.update(cx, |w, _, cx| {
+                        if w.is_open() {
+                            cx.notify();
+                        }
+                        w.is_open()
+                    }).unwrap_or(false);
                 }
             }
             PopupKind::Language => {
@@ -929,7 +997,7 @@ impl TopBar {
                 }
             }
             PopupKind::AppMenu => {
-                if let Some(h) = self.launcher_window.take() {
+                if let Some(h) = self.launcher_window {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
@@ -1085,37 +1153,71 @@ impl TopBar {
         }
     }
 
-    fn toggle_launcher_widget(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.launcher_window.take() {
-            if handle
-                .update(cx, |widget, window, cx| {
-                    widget.start_close(window, cx);
-                })
-                .is_ok()
-            {
-                return;
-            }
-        }
-
+    fn create_launcher(&mut self, hidden: bool, cx: &mut Context<Self>) {
         let initial_apps = self.launcher_apps.clone();
         let initial_count = if initial_apps.is_empty() {
             crate::ui::launcher_window::LAUNCHER_MAX_VISIBLE_ROWS
         } else {
             initial_apps.len()
         };
-        let (options, widget_height) = crate::build_launcher_window_options(cx, initial_count);
-
+        let (mut options, _) = crate::build_launcher_window_options(cx, initial_count);
+        let (start, ready) = if hidden {
+            let WindowKind::LayerShell(layer) = &mut options.kind else { return };
+            layer.keyboard_interactivity = KeyboardInteractivity::None;
+            options.focus = false;
+            let (send, receive) = futures::channel::oneshot::channel();
+            (LauncherStart::Prewarm(send), Some(receive))
+        } else {
+            (LauncherStart::Cold, None)
+        };
+        self.launcher_pending_toggle = Some(false);
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| LauncherWidget::new(window, cx, initial_apps, widget_height))
+            cx.new(move |cx| LauncherWidget::new(window, cx, initial_apps, start))
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(handle) = open_task.await {
-                let _ = this.update(cx, |this, _| {
-                    this.launcher_window = Some(handle);
-                });
+            let mut handle = open_task.await.ok();
+            if let Some(ready) = ready {
+                if ready.await.is_err() {
+                    handle = None;
+                }
             }
+            let _ = this.update(cx, |this, cx| {
+                this.launcher_window = handle;
+                if this.launcher_pending_toggle.take() == Some(true) {
+                    this.toggle_launcher_widget(cx);
+                }
+            });
         })
         .detach();
+    }
+
+    fn toggle_launcher_widget(&mut self, cx: &mut Context<Self>) {
+        if let Some(toggle) = &mut self.launcher_pending_toggle {
+            *toggle = !*toggle;
+            return;
+        }
+        if let Some(handle) = self.launcher_window {
+            let apps = &self.launcher_apps;
+            match handle.update(cx, |widget, window, cx| {
+                if widget.is_open() {
+                    widget.start_close(window, cx);
+                    return true;
+                }
+                window.set_layer_popup_visible(true);
+                window.replace_root(cx, |window, cx| {
+                    LauncherWidget::new(window, cx, apps.clone(), LauncherStart::Reopen)
+                });
+                false
+            }) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => self.launcher_window = None,
+            }
+        }
+
+        if self.launcher_window.is_none() {
+            self.create_launcher(false, cx);
+        }
 
         let refresh_task = cx.background_executor().spawn(async move {
             crate::launcher::load_applications()
@@ -2392,7 +2494,45 @@ impl Render for TopBar {
             }
         }
 
-        let entity = cx.entity().clone();
+        let bar = cx.entity();
+        let swipe_handlers = gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| Self::register_swipe_handlers(window, bar),
+        ).absolute().size_full();
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(BAR_HEIGHT))
+            .pl(px(10.))
+            .pr(px(4.))
+            .bg(rgba(0x000000ff))
+            .font_family("Fira Sans")
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    let x = event.position.x.as_f32();
+                    let y = event.position.y.as_f32();
+                    this.swipe_start = Some((x, y, Instant::now()));
+                    this.swipe_target = None;
+                    this.swipe_suppressed_click = false;
+                }),
+            )
+            .child(swipe_handlers)
+            .child(left_row)
+            .child(center_row)
+            .child(right_row)
+    }
+}
+
+impl TopBar {
+    fn register_swipe_handlers(window: &mut Window, bar: gpui::Entity<Self>) {
+        let entity = bar.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
             if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
@@ -2406,7 +2546,7 @@ impl Render for TopBar {
             });
         });
 
-        let entity = cx.entity().clone();
+        let entity = bar.clone();
         window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, event_window, cx| {
             if phase != gpui::DispatchPhase::Bubble {
                 return;
@@ -2468,7 +2608,7 @@ impl Render for TopBar {
             });
         });
 
-        let entity = cx.entity().clone();
+        let entity = bar.clone();
         window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
             if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
@@ -2487,33 +2627,6 @@ impl Render for TopBar {
                 }
             });
         });
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .h(px(BAR_HEIGHT))
-            .pl(px(10.))
-            .pr(px(4.))
-            .bg(rgba(0x000000ff))
-            .font_family("Fira Sans")
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0xffffff))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    let x = event.position.x.as_f32();
-                    let y = event.position.y.as_f32();
-                    this.swipe_start = Some((x, y, Instant::now()));
-                    this.swipe_target = None;
-                    this.swipe_suppressed_click = false;
-                }),
-            )
-            .child(left_row)
-            .child(center_row)
-            .child(right_row)
     }
 }
 

@@ -805,6 +805,14 @@ impl WaylandClientStatePtr {
         }
     }
 
+    pub fn replace_layer_surface(&self, old: &ObjectId, new: ObjectId) {
+        let client = self.get_client();
+        let window = client.borrow().windows[old].clone();
+        // Clear focus and pointer references associated with the retired surface.
+        self.drop_window(old);
+        client.borrow_mut().windows.insert(new, window);
+    }
+
     pub fn drop_window(&self, surface_id: &ObjectId) {
         let client = self.get_client();
         let mut state = client.borrow_mut();

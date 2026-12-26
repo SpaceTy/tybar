@@ -117,6 +117,7 @@ pub struct WaylandWindowState {
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
+    fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     outputs: FxHashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
@@ -180,34 +181,13 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let requested_size = layer_shell_protocol_size(params.bounds.size);
-            layer_surface.set_size(requested_size.width, requested_size.height);
-
-            layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
-            layer_surface.set_keyboard_interactivity(
-                super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
-            );
-
-            if let Some(margin) = options.margin {
-                layer_surface.set_margin(
-                    f32::from(margin.0) as i32,
-                    f32::from(margin.1) as i32,
-                    f32::from(margin.2) as i32,
-                    f32::from(margin.3) as i32,
-                )
-            }
-
-            if let Some(exclusive_zone) = options.exclusive_zone {
-                layer_surface.set_exclusive_zone(f32::from(exclusive_zone) as i32);
-            }
-
-            if let Some(exclusive_edge) = options.exclusive_edge {
-                Self::apply_exclusive_edge(&layer_surface, options.anchor, exclusive_edge);
-            }
+            WaylandLayerSurfaceState::configure(&layer_surface, options, params.bounds.size);
 
             return Ok(WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState {
                 layer_surface,
                 anchor: options.anchor,
+                options: options.clone(),
+                hidden: false,
             }));
         }
 
@@ -318,6 +298,41 @@ pub struct WaylandXdgSurfaceState {
 pub struct WaylandLayerSurfaceState {
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     anchor: Anchor,
+    options: gpui::layer_shell::LayerShellOptions,
+    hidden: bool,
+}
+
+impl WaylandLayerSurfaceState {
+    fn configure(
+        layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        options: &gpui::layer_shell::LayerShellOptions,
+        bounds: Size<Pixels>,
+    ) {
+        let requested_size = layer_shell_protocol_size(bounds);
+        layer_surface.set_size(requested_size.width, requested_size.height);
+
+        layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
+        layer_surface.set_keyboard_interactivity(
+            super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
+        );
+
+        if let Some(margin) = options.margin {
+            layer_surface.set_margin(
+                f32::from(margin.0) as i32,
+                f32::from(margin.1) as i32,
+                f32::from(margin.2) as i32,
+                f32::from(margin.3) as i32,
+            )
+        }
+
+        if let Some(exclusive_zone) = options.exclusive_zone {
+            layer_surface.set_exclusive_zone(f32::from(exclusive_zone) as i32);
+        }
+
+        if let Some(exclusive_edge) = options.exclusive_edge {
+            WaylandSurfaceState::apply_exclusive_edge(layer_surface, options.anchor, exclusive_edge);
+        }
+    }
 }
 
 pub struct WaylandPopupSurfaceState {
@@ -619,10 +634,13 @@ impl WaylandWindowState {
             surface_state,
             parent,
             children: FxHashMap::default(),
-            surface,
+            surface: surface.clone(),
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
+            fractional_scale: globals.fractional_scale_manager.as_ref().map(|manager| {
+                manager.get_fractional_scale(&surface, &globals.qh, surface.id())
+            }),
             viewport,
             globals,
             outputs: FxHashMap::default(),
@@ -815,6 +833,10 @@ impl Drop for WaylandWindow {
         // decorations are gone. layer_surface has no dependencies.
         state.surface_state.destroy();
 
+        if let Some(scale) = state.fractional_scale.take() {
+            scale.destroy();
+        }
+
         // Viewport must be destroyed before the wl_surface.
         // See https://wayland.app/protocols/viewporter#wp_viewport
         if let Some(viewport) = &state.viewport {
@@ -867,10 +889,6 @@ impl WaylandWindow {
             popup_grab,
             target_output,
         )?;
-
-        if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
-            fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
-        }
 
         let viewport = globals
             .viewporter
@@ -980,6 +998,9 @@ impl WaylandWindowStatePtr {
     }
 
     fn complete_frame(&self) {
+        if !self.is_configured() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
 
         let frame_loop = self.frame_loop.get();
@@ -1367,6 +1388,12 @@ impl WaylandWindowStatePtr {
                 height,
                 serial,
             } => {
+                if let WaylandSurfaceState::LayerShell(layer) = &self.state.borrow().surface_state {
+                    if layer.hidden {
+                        layer.layer_surface.ack_configure(serial);
+                        return false;
+                    }
+                }
                 let size = if width == 0 || height == 0 {
                     None
                 } else {
@@ -2066,6 +2093,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        if !self.0.is_configured() {
+            return;
+        }
         let mut state = self.borrow_mut();
         let state = &mut *state;
         let Some(renderer) = &mut state.renderer else {
@@ -2165,6 +2195,95 @@ impl PlatformWindow for WaylandWindow {
                 edge.to_xdg(),
             )
         }
+    }
+
+    fn set_layer_popup_visible(&self, mapped: bool) -> bool {
+        let mut state = self.borrow_mut();
+        let size = state.bounds.size;
+        let globals = state.globals.clone();
+        let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state else {
+            return false;
+        };
+        if mapped == !layer.hidden {
+            return true;
+        }
+        layer.hidden = !mapped;
+        if mapped {
+            layer.options.keyboard_interactivity = gpui::layer_shell::KeyboardInteractivity::OnDemand;
+            WaylandLayerSurfaceState::configure(&layer.layer_surface, &layer.options, size);
+            state.redraw_requested = true;
+            state.surface.commit();
+            return true;
+        }
+
+        // Niri throttles callbacks on a remapped wl_surface. Prepare a new
+        // native surface while closed, retaining the device, pipelines and atlas.
+        let options = layer.options.clone();
+        let surface = globals.compositor.create_surface(&globals.qh, ());
+        let raw = RawWindow {
+            window: surface.id().as_ptr().cast(),
+            display: surface.backend().upgrade().unwrap().display_ptr().cast(),
+        };
+        let config = WgpuSurfaceConfig {
+            size: state.bounds.to_device_pixels(state.scale).size,
+            transparent: true,
+            preferred_present_mode: None,
+        };
+        let client = state.client.get_client();
+        let context = client.borrow().gpu_context.clone();
+        let context = context.borrow();
+        let Some(context) = context.as_ref() else {
+            surface.destroy();
+            return false;
+        };
+        let renderer = state.renderer.as_mut().unwrap();
+        renderer.unconfigure_surface();
+        if renderer.replace_surface(&raw, config, &context.instance).is_err() {
+            surface.destroy();
+            return false;
+        }
+        let role = globals.layer_shell.as_ref().unwrap().get_layer_surface(
+            &surface, None, super::layer_shell::wayland_layer(options.layer),
+            options.namespace.clone(), &globals.qh, surface.id(),
+        );
+        if let Some(scale) = state.fractional_scale.take() {
+            scale.destroy();
+        }
+        state.fractional_scale = globals.fractional_scale_manager.as_ref().map(|manager| {
+            manager.get_fractional_scale(&surface, &globals.qh, surface.id())
+        });
+        if let Some(viewport) = state.viewport.take() {
+            viewport.destroy();
+        }
+        state.viewport = globals.viewporter.as_ref().map(|v| {
+            let viewport = v.get_viewport(&surface, &globals.qh, ());
+            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            viewport
+        });
+        state.client.replace_layer_surface(&state.surface.id(), surface.id());
+        state.surface_state.destroy();
+        state.surface.destroy();
+        state.surface = surface;
+        state.surface_state = WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState {
+            layer_surface: role,
+            anchor: options.anchor,
+            options,
+            hidden: true,
+        });
+        state.outputs.clear();
+        state.hovered = false;
+        state.pending_frame_callback = None;
+        self.0.frame_loop.set(FrameLoop::Unconfigured);
+        state.presentation = PresentationState::Unpresented;
+        let was_active = state.active;
+        drop(state);
+        if was_active {
+            let window = self.0.clone();
+            globals.executor.spawn(async move {
+                window.set_focused(false);
+            }).detach();
+        }
+        true
     }
 
     fn set_exclusive_zone(&self, zone: Pixels) {

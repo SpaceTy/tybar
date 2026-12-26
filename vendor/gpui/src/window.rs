@@ -3142,6 +3142,12 @@ impl Window {
         self.platform_window.request_decorations(decorations);
     }
 
+    /// Park or show an on-demand layer popup without dropping its renderer.
+    /// Returns false on platforms without layer-shell support.
+    pub fn set_layer_popup_visible(&self, visible: bool) -> bool {
+        self.platform_window.set_layer_popup_visible(visible)
+    }
+
     /// Set the exclusive zone for a layer-shell surface: how much screen space it
     /// reserves so other surfaces avoid occluding it (e.g. a panel reserving space).
     /// Positive values reserve that distance from the anchored edge, 0 lets the
