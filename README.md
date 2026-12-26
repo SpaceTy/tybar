@@ -1,6 +1,6 @@
 # Bluetooth Widget
 
-A lightweight GTK4-based Bluetooth device manager for Linux.
+A lightweight GPUI-based Bluetooth device manager for Linux.
 
 ## What It Does
 
@@ -20,8 +20,9 @@ cargo run
 
 ## Architecture
 
-- `main.rs` - Entry point and application lifecycle
-- `ui/` - GTK4 interface components
+- `main.rs` - Entry point, window setup and lifecycle (Wayland layer-shell on Wayland, top-right fallback otherwise)
+- `ui/` - GPUI interface components
+- `assets/` - Embedded SVG icons
 - `bluetooth.rs` - Bluetooth device communication
 - `config.rs` - Configuration management
-
+- `vendor/` - Patched GPUI crates for compatibility with the stable Rust toolchain

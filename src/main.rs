@@ -1,40 +1,185 @@
+mod assets;
 mod bluetooth;
 mod config;
 mod ui;
 
-use gtk4::prelude::*;
-use gtk4::Application;
-use ui::window::Window;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+use gpui::{
+    layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
+    point, px, App, AppContext, Bounds, Size, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowKind, WindowOptions,
+};
+use gpui_platform::application;
+
+use crate::assets::Assets;
+use crate::bluetooth::BluetoothService;
+use crate::config::Config;
+use crate::ui::window::BluetoothWidget;
+
+const MIN_EDGE_MARGIN: f32 = 24.0;
+const RIGHT_MARGIN_RATIO: f32 = 0.10;
+const TOP_MARGIN_RATIO: f32 = 0.02;
+
+fn compute_margins(cx: &App) -> (f32, f32) {
+    let display = cx
+        .primary_display()
+        .or_else(|| cx.displays().into_iter().next());
+
+    display
+        .map(|display| {
+            let bounds = display.bounds();
+            let top_margin = (bounds.size.height.as_f32() * TOP_MARGIN_RATIO)
+                .round()
+                .max(MIN_EDGE_MARGIN);
+            let right_margin = (bounds.size.width.as_f32() * RIGHT_MARGIN_RATIO)
+                .round()
+                .max(MIN_EDGE_MARGIN);
+            (top_margin, right_margin)
+        })
+        .unwrap_or((MIN_EDGE_MARGIN, 96.0))
+}
+
+fn build_window_options(config: &Config, cx: &App) -> WindowOptions {
+    let width = px(config.window_width as f32);
+    let height = px(config.window_height as f32);
+    let window_size = Size { width, height };
+    let (top_margin, right_margin) = compute_margins(cx);
+    let app_id = Some("com.bluewidget".to_string());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "bluetooth-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::RIGHT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: true,
+            is_movable: false,
+            ..Default::default()
+        }
+    } else {
+        eprintln!(
+            "gpui-layer-shell is not available without Wayland; using a regular window positioned top-right"
+        );
+
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = match display {
+            Some(display) => {
+                let bounds = display.visible_bounds();
+                point(
+                    bounds.right() - width - px(right_margin),
+                    bounds.top() + px(top_margin),
+                )
+            }
+            None => point(px(right_margin), px(top_margin)),
+        };
+
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: true,
+            ..Default::default()
+        }
+    }
+}
 
 fn main() {
     let total_start = Instant::now();
     println!("[SPEED] main() started");
-    
-    let app_build_start = Instant::now();
-    let app = Application::builder()
-        .application_id("com.bluewidget")
-        .build();
-    println!("[SPEED] Application::builder().build() took: {:.2?}", app_build_start.elapsed());
 
-    app.connect_activate(|app| {
-        let activate_start = Instant::now();
-        println!("[SPEED] connect_activate() callback started");
+    let config_start = Instant::now();
+    let config = Config::load();
+    println!(
+        "[SPEED] Config::load() took: {:.2?}",
+        config_start.elapsed()
+    );
 
-        let window = Window::new(app);
-        let window_elapsed = activate_start.elapsed();
-        println!("[SPEED] Window::new() took: {:.2?}", window_elapsed);
-
-        let present_start = Instant::now();
-        window.present();
-        println!("[SPEED] window.present() took: {:.2?}", present_start.elapsed());
-
-        println!("[SPEED] Total activate time: {:.2?}", activate_start.elapsed());
-    });
+    let bt_start = Instant::now();
+    let bluetooth_service = Arc::new(Mutex::new(BluetoothService::new().unwrap_or_else(|e| {
+        eprintln!("Failed to initialize Bluetooth service: {}", e);
+        panic!("Bluetooth service init failed");
+    })));
+    let powered = bluetooth_service
+        .lock()
+        .map(|service| service.is_powered())
+        .unwrap_or(false);
+    println!(
+        "[SPEED] BluetoothService::new() took: {:.2?}",
+        bt_start.elapsed()
+    );
 
     println!("[SPEED] Starting app.run()...");
     let app_run_start = Instant::now();
-    app.run();
+
+    application().with_assets(Assets).run(move |cx| {
+        let activate_start = Instant::now();
+        println!("[SPEED] connect_activate() callback started");
+
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let options = build_window_options(&config, cx);
+        let bt_enabled = config.enable_bluetooth_functionality;
+        let open_start = Instant::now();
+        let open_task = cx.open_window(options, move |window, cx| {
+            let bluetooth_service = bluetooth_service.clone();
+            cx.new(move |cx| {
+                BluetoothWidget::new(window, cx, bluetooth_service, bt_enabled, powered)
+            })
+        });
+
+        cx.spawn(async move |cx| match open_task.await {
+            Ok(_) => {
+                println!(
+                    "[SPEED] window opened in {:.2?}",
+                    open_start.elapsed()
+                );
+                cx.update(|cx| cx.activate(true));
+            }
+            Err(error) => {
+                eprintln!("Failed to open window: {error:#}");
+            }
+        })
+        .detach();
+
+        println!(
+            "[SPEED] Total activate time: {:.2?}",
+            activate_start.elapsed()
+        );
+    });
+
     println!("[SPEED] app.run() took: {:.2?}", app_run_start.elapsed());
-    println!("[SPEED] Total application runtime: {:.2?}", total_start.elapsed());
+    println!(
+        "[SPEED] Total application runtime: {:.2?}",
+        total_start.elapsed()
+    );
 }

@@ -1,91 +1,118 @@
-use gtk4::prelude::*;
-use gtk4::{Align, Box, Button, Image, Label, ListBoxRow, Orientation, Switch};
+use gpui::prelude::*;
+use gpui::{
+    div, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, Rgba, Window,
+};
+
 use crate::bluetooth::BluetoothDevice;
 
-pub struct DeviceRow {
-    pub row: ListBoxRow,
-    pub connect_switch: Option<Switch>,
-    pub pair_button: Option<Button>,
+pub fn device_icon_path(icon_name: &str) -> &'static str {
+    match icon_name {
+        "audio-headphones" => "icons/audio-headphones.svg",
+        "input-keyboard" => "icons/input-keyboard.svg",
+        "input-mouse" => "icons/input-mouse.svg",
+        "input-tablet" => "icons/input-tablet.svg",
+        "phone" => "icons/phone.svg",
+        "computer" => "icons/computer.svg",
+        "camera-photo" => "icons/camera-photo.svg",
+        "camera-video" => "icons/camera-video.svg",
+        _ => "icons/bluetooth.svg",
+    }
 }
 
-impl DeviceRow {
-    pub fn new(device: &BluetoothDevice) -> Self {
-        let row = ListBoxRow::new();
-        
-        let box_container = Box::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(8)
-            .margin_start(8)
-            .margin_end(8)
-            .margin_top(3)
-            .margin_bottom(3)
-            .build();
+pub fn render_switch(checked: bool) -> impl IntoElement {
+    let track_color: Rgba = if checked {
+        rgb(0x3b82f6)
+    } else {
+        rgba(0xffffff33)
+    };
+    let knob_margin = if checked { px(20.) } else { px(2.) };
 
-        // Device icon
-        let icon = Image::builder()
-            .icon_name(&device.get_icon_name())
-            .pixel_size(16)
-            .valign(Align::Center)
-            .build();
-        box_container.append(&icon);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w(px(38.))
+        .h(px(20.))
+        .rounded_full()
+        .bg(track_color)
+        .child(
+            div()
+                .size(px(16.))
+                .rounded_full()
+                .bg(rgb(0xffffff))
+                .ml(knob_margin),
+        )
+}
 
-        // Device info
-        let info_box = Box::builder()
-            .orientation(Orientation::Vertical)
-            .spacing(1)
-            .build();
+pub fn render_device_row(
+    device: &BluetoothDevice,
+    connect_handler: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    pair_handler: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let address = device.address;
+    let icon_name = device.get_icon_name();
 
-        let name_label = Label::builder()
-            .label(&device.name)
-            .use_markup(true)
-            .xalign(0.0)
-            .valign(Align::Center)
-            .build();
-        name_label.set_markup(&format!("<b>{}</b>", glib::markup_escape_text(&device.name)));
-        info_box.append(&name_label);
+    let control: AnyElement = if device.paired {
+        div()
+            .id(format!("device-connect-{address}"))
+            .cursor_pointer()
+            .on_click(connect_handler)
+            .child(render_switch(device.connected))
+            .into_any_element()
+    } else {
+        div()
+            .id(format!("device-pair-{address}"))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded_sm()
+            .bg(rgba(0xffffff1a))
+            .hover(|style| style.bg(rgba(0xffffff33)))
+            .active(|style| style.opacity(0.8))
+            .cursor_pointer()
+            .text_sm()
+            .on_click(pair_handler)
+            .child("Pair")
+            .into_any_element()
+    };
 
-        let addr_label = Label::builder()
-            .label(&device.address.to_string())
-            .xalign(0.0)
-            .valign(Align::Center)
-            .css_classes(vec!["dim-label"])
-            .build();
-        info_box.append(&addr_label);
-
-        box_container.append(&info_box);
-
-        // Spacer
-        let spacer = Box::new(Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        box_container.append(&spacer);
-
-        let mut connect_switch = None;
-        let mut pair_button = None;
-
-        if device.paired {
-            let switch = Switch::builder()
-                .active(device.connected)
-                .tooltip_text("Connect/Disconnect")
-                .valign(Align::Center)
-                .build();
-            box_container.append(&switch);
-            connect_switch = Some(switch);
-        } else {
-            let button = Button::builder()
-                .label("Pair")
-                .css_classes(vec!["flat"])
-                .valign(Align::Center)
-                .build();
-            box_container.append(&button);
-            pair_button = Some(button);
-        }
-
-        row.set_child(Some(&box_container));
-
-        Self {
-            row,
-            connect_switch,
-            pair_button,
-        }
-    }
+    div()
+        .id(format!("device-row-{address}"))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(3.))
+        .rounded_sm()
+        .hover(|style| style.bg(rgba(0xffffff1a)))
+        .child(
+            svg()
+                .path(device_icon_path(&icon_name))
+                .size(px(16.))
+                .flex_none()
+                .text_color(rgb(0xffffff)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_sm()
+                        .truncate()
+                        .child(device.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(0xffffffb3))
+                        .truncate()
+                        .child(address.to_string()),
+                ),
+        )
+        .child(control)
 }
