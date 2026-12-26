@@ -13,6 +13,11 @@ use crate::ui::device_row::{render_device_row, render_switch};
 use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
 const HEADER_HEIGHT: f32 = 50.0;
+pub const BLUETOOTH_PADDING: f32 = 8.0;
+pub const BLUETOOTH_HEADER_ROW_HEIGHT: f32 = 36.0;
+pub const BLUETOOTH_GAP: f32 = 4.0;
+pub const BLUETOOTH_DIVIDER_HEIGHT: f32 = 1.0;
+pub const BLUETOOTH_EMPTY_HEIGHT: f32 = 36.0;
 
 pub struct BluetoothWidget {
     bluetooth_service: Arc<Mutex<BluetoothService>>,
@@ -316,8 +321,8 @@ impl BluetoothWidget {
             .flex()
             .flex_row()
             .items_center()
+            .h(px(BLUETOOTH_HEADER_ROW_HEIGHT))
             .gap(px(6.))
-            .py(px(4.))
             .child(
                 svg()
                     .path("icons/bluetooth.svg")
@@ -412,7 +417,10 @@ impl BluetoothWidget {
             .when(self.devices.is_empty(), |element| {
                 element.child(
                     div()
-                        .p(px(8.))
+                        .h(px(BLUETOOTH_EMPTY_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
                         .text_color(rgba(0xffffffb3))
                         .child("No devices found"),
                 )
@@ -451,8 +459,8 @@ impl Render for BluetoothWidget {
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .p(px(8.))
+            .gap(px(BLUETOOTH_GAP))
+            .p(px(BLUETOOTH_PADDING))
             .when(self.flush_right, |el| el.rounded_bl(px(12.)))
             .when(!self.flush_right, |el| el.rounded_b(px(12.)))
             .bg(rgba(0x000000d9))
@@ -485,7 +493,7 @@ impl Render for BluetoothWidget {
                 }),
             )
             .child(self.render_header(cx))
-            .child(div().h(px(1.)).w_full().bg(rgba(0xffffff33)))
+            .child(div().h(px(BLUETOOTH_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
             .child(self.render_device_list(cx));
 
         wrap_widget_animation_with_corners(

@@ -29,11 +29,15 @@ pub fn macos_swipe_ease(t: f32) -> f32 {
     raw(t) / raw(1.0)
 }
 
-/// Smooth cubic ease-out for closing so the panel exits evenly without an abrupt
-/// first-frame jump or a long stalling tail.
+/// Smooth cubic ease-in-out for closing so the first frames accelerate gently
+/// (hiding any compositor focus-switch hitch) and decelerate softly at the end.
 pub fn close_ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
 /// Wraps a widget body and optional concave corner fillets so the corners move

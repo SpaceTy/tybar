@@ -63,15 +63,39 @@ fn compute_margins(cx: &App, right_margin_override: Option<f32>) -> (f32, f32) {
     (top_margin, right_margin)
 }
 
+pub fn bluetooth_widget_height(device_count: usize, max_height: f32) -> f32 {
+    use crate::ui::device_row::DEVICE_ROW_HEIGHT;
+    use crate::ui::window::{
+        BLUETOOTH_DIVIDER_HEIGHT, BLUETOOTH_EMPTY_HEIGHT, BLUETOOTH_GAP,
+        BLUETOOTH_HEADER_ROW_HEIGHT, BLUETOOTH_PADDING,
+    };
+
+    let base_height = BLUETOOTH_PADDING * 2.0
+        + BLUETOOTH_HEADER_ROW_HEIGHT
+        + BLUETOOTH_GAP
+        + BLUETOOTH_DIVIDER_HEIGHT
+        + BLUETOOTH_GAP;
+    let content = if device_count == 0 {
+        BLUETOOTH_EMPTY_HEIGHT
+    } else {
+        device_count as f32 * DEVICE_ROW_HEIGHT
+    };
+    (base_height + content).min(max_height).round()
+}
+
 pub fn build_bluetooth_window_options(
     config: &Config,
     cx: &App,
     right_margin_override: Option<f32>,
     flush_right: bool,
+    device_count: usize,
 ) -> WindowOptions {
     let fillet_extra = if flush_right { 36.0 } else { 72.0 };
     let width = px(config.window_width as f32 + fillet_extra);
-    let height = px(config.window_height as f32);
+    let height = px(bluetooth_widget_height(
+        device_count,
+        config.window_height as f32,
+    ));
     let window_size = Size { width, height };
     let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
     let app_id = Some("com.bluewidget".to_string());
@@ -291,6 +315,7 @@ fn main() {
                             cx,
                             Some(96.0),
                             false,
+                            3,
                         );
                         cx.open_window(options, move |window, cx| {
                             let bt = bt_for_test.clone();

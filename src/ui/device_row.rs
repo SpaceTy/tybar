@@ -5,6 +5,8 @@ use gpui::{
 
 use crate::bluetooth::BluetoothDevice;
 
+pub const DEVICE_ROW_HEIGHT: f32 = 50.0;
+
 pub fn device_icon_path(icon_name: &str) -> &'static str {
     match icon_name {
         "audio-headphones" => "icons/audio-headphones.svg",
@@ -80,9 +82,9 @@ pub fn render_device_row(
         .flex()
         .flex_row()
         .items_center()
+        .h(px(DEVICE_ROW_HEIGHT))
         .gap(px(8.))
         .px(px(8.))
-        .py(px(3.))
         .rounded_sm()
         .hover(|style| style.bg(rgba(0xffffff1a)))
         .child(

@@ -263,18 +263,19 @@ impl TopBar {
         let raw_right_margin = pos.right_distance - width / 2.0;
         let flush_right = raw_right_margin <= 0.0;
         let right_margin = raw_right_margin.max(0.0).round();
+        let bluetooth_service = self.bluetooth_service.clone();
+        let bt_enabled = self.config.enable_bluetooth_functionality;
+        let (powered, device_count) = bluetooth_service
+            .lock()
+            .map(|service| (service.is_powered(), service.get_devices().len()))
+            .unwrap_or((false, 0));
         let options = crate::build_bluetooth_window_options(
             &self.config,
             cx,
             Some(right_margin),
             flush_right,
+            device_count,
         );
-        let bluetooth_service = self.bluetooth_service.clone();
-        let bt_enabled = self.config.enable_bluetooth_functionality;
-        let powered = bluetooth_service
-            .lock()
-            .map(|service| service.is_powered())
-            .unwrap_or(false);
 
         let open_task = cx.open_window(options, move |window, cx| {
             let bluetooth_service = bluetooth_service.clone();
