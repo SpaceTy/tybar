@@ -303,9 +303,33 @@ pub fn build_control_window_options(
     }
 }
 
-pub fn build_wifi_window_options(config: &Config, cx: &App, left_margin: f32) -> WindowOptions {
-    let width = px(config.window_width as f32);
-    let height = px(config.window_height as f32);
+pub fn wifi_widget_height(network_count: usize, max_height: f32) -> f32 {
+    use crate::ui::wifi_window::{
+        WIFI_DIVIDER_HEIGHT, WIFI_EMPTY_HEIGHT, WIFI_GAP, WIFI_HEADER_ROW_HEIGHT, WIFI_PADDING,
+        WIFI_ROW_HEIGHT,
+    };
+
+    let base_height =
+        WIFI_PADDING * 2.0 + WIFI_HEADER_ROW_HEIGHT + WIFI_GAP + WIFI_DIVIDER_HEIGHT + WIFI_GAP;
+    let content = if network_count == 0 {
+        WIFI_EMPTY_HEIGHT
+    } else {
+        network_count as f32 * WIFI_ROW_HEIGHT
+    };
+    (base_height + content).min(max_height).round()
+}
+
+pub fn build_wifi_window_options(
+    config: &Config,
+    cx: &App,
+    left_margin: f32,
+    network_count: usize,
+) -> WindowOptions {
+    let width = px(config.window_width as f32 + 72.0);
+    let height = px(wifi_widget_height(
+        network_count,
+        config.window_height as f32,
+    ));
     let window_size = Size { width, height };
     let top_margin = 0.0;
     let app_id = Some("com.wifiwidget".to_string());
@@ -332,6 +356,7 @@ pub fn build_wifi_window_options(config: &Config, cx: &App, left_margin: f32) ->
             show: true,
             is_resizable: true,
             is_movable: false,
+            inactive_frame_interval: None,
             ..Default::default()
         }
     } else {
@@ -358,6 +383,7 @@ pub fn build_wifi_window_options(config: &Config, cx: &App, left_margin: f32) ->
             focus: true,
             show: true,
             is_resizable: true,
+            inactive_frame_interval: None,
             ..Default::default()
         }
     }

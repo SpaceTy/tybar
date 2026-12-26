@@ -8,9 +8,16 @@ use gpui::{
 };
 
 use crate::ui::device_row::render_switch;
+use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 use crate::wifi::{WifiNetwork, WifiService};
 
 const HEADER_HEIGHT: f32 = 50.0;
+pub const WIFI_PADDING: f32 = 8.0;
+pub const WIFI_HEADER_ROW_HEIGHT: f32 = 36.0;
+pub const WIFI_GAP: f32 = 4.0;
+pub const WIFI_DIVIDER_HEIGHT: f32 = 1.0;
+pub const WIFI_EMPTY_HEIGHT: f32 = 36.0;
+pub const WIFI_ROW_HEIGHT: f32 = 50.0;
 
 pub struct WifiWidget {
     wifi_service: Arc<Mutex<WifiService>>,
@@ -21,6 +28,7 @@ pub struct WifiWidget {
     swipe_start: Option<(f32, Instant)>,
     swipe_ignore: bool,
     was_active: bool,
+    close_started: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -60,9 +68,9 @@ fn render_network_row(
         .flex()
         .flex_row()
         .items_center()
+        .h(px(WIFI_ROW_HEIGHT))
         .gap(px(8.))
         .px(px(8.))
-        .py(px(3.))
         .rounded_sm()
         .hover(|style| style.bg(rgba(0xffffff1a)))
         .child(
@@ -123,6 +131,7 @@ impl WifiWidget {
             swipe_start: None,
             swipe_ignore: false,
             was_active: window.is_window_active(),
+            close_started: None,
             _subscriptions: Vec::new(),
         };
 
@@ -136,18 +145,23 @@ impl WifiWidget {
                 return;
             }
 
+            if !this.mouse_down {
+                this.start_close(window, cx);
+                return;
+            }
+
             cx.spawn_in(window, async move |this, cx| {
                 for _ in 0..10 {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
 
-                    let should_stop = match this.update_in(cx, |this, window, _cx| {
+                    let should_stop = match this.update_in(cx, |this, window, cx| {
                         if window.is_window_active() {
                             return true;
                         }
                         if !this.mouse_down {
-                            window.remove_window();
+                            this.start_close(window, cx);
                             return true;
                         }
                         false
@@ -175,6 +189,24 @@ impl WifiWidget {
         .detach();
 
         this
+    }
+
+    pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_started.is_some() {
+            return;
+        }
+        self.close_started = Some(Instant::now());
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(WIDGET_CLOSE_DURATION)
+                .await;
+            let _ = this.update_in(cx, |_this, window, _cx| {
+                window.remove_window();
+            });
+        })
+        .detach();
     }
 
     fn refresh_networks(&mut self, cx: &mut Context<Self>) {
@@ -269,34 +301,24 @@ impl WifiWidget {
     }
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = if self.enabled { "On" } else { "Off" };
-        let status_color = if self.enabled {
-            rgb(0x2ecc71)
+        let icon_color = if self.enabled {
+            rgb(0xffffff)
         } else {
-            rgb(0xe74c3c)
+            rgb(0x666666)
         };
 
         div()
             .flex()
             .flex_row()
             .items_center()
+            .h(px(WIFI_HEADER_ROW_HEIGHT))
             .gap(px(6.))
-            .py(px(4.))
             .child(
                 svg()
                     .path("icons/wifi.svg")
                     .size(px(18.))
                     .flex_none()
-                    .text_color(rgb(0xffffff)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(div().font_weight(FontWeight::BOLD).child("Wi-Fi"))
-                    .child(div().text_color(status_color).child(status)),
+                    .text_color(icon_color),
             )
             .child(div().flex_1())
             .child(icon_button(
@@ -325,9 +347,9 @@ impl WifiWidget {
             .child(icon_button(
                 "wifi-close-button",
                 "icons/close.svg",
-                |_: &ClickEvent, window, _cx| {
-                    window.remove_window();
-                },
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.start_close(window, cx);
+                }),
             ))
     }
 
@@ -358,7 +380,10 @@ impl WifiWidget {
             .when(self.networks.is_empty(), |element| {
                 element.child(
                     div()
-                        .p(px(8.))
+                        .h(px(WIFI_EMPTY_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
                         .text_color(rgba(0xffffffb3))
                         .child(if self.enabled {
                             "No networks found"
@@ -370,7 +395,7 @@ impl WifiWidget {
             .children(rows)
     }
 
-    fn finish_pointer(&mut self, y: f32, window: &mut Window) {
+    fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
 
         let Some((start_y, started_at)) = self.swipe_start.take() else {
@@ -386,21 +411,23 @@ impl WifiWidget {
         let swipe_distance = start_y - y;
         let swipe_time = started_at.elapsed().as_secs_f64();
         if swipe_distance > 150.0 && swipe_time < 0.5 {
-            window.remove_window();
+            self.start_close(window, cx);
         }
     }
 }
 
 impl Render for WifiWidget {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = div()
             .id("wifi-root")
-            .size_full()
+            .flex_1()
+            .h_full()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .p(px(8.))
-            .bg(rgba(0x000000d9))
+            .gap(px(WIFI_GAP))
+            .p(px(WIFI_PADDING))
+            .rounded_b(px(12.))
+            .bg(rgba(0x000000ff))
             .text_color(rgb(0xffffff))
             .text_sm()
             .on_mouse_down(
@@ -414,8 +441,8 @@ impl Render for WifiWidget {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, _cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window);
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
                 }),
             )
             .on_mouse_up_out(
@@ -427,7 +454,15 @@ impl Render for WifiWidget {
                 }),
             )
             .child(self.render_header(cx))
-            .child(div().h(px(1.)).w_full().bg(rgba(0xffffff33)))
-            .child(self.render_network_list(cx))
+            .child(div().h(px(WIFI_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
+            .child(self.render_network_list(cx));
+
+        wrap_widget_animation_with_corners(
+            "wifi-widget",
+            self.close_started.is_some(),
+            window.viewport_size().height.as_f32(),
+            false,
+            body,
+        )
     }
 }

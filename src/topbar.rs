@@ -364,8 +364,8 @@ impl TopBar {
     fn toggle_wifi_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if let Some(handle) = self.wifi_window.take() {
             if handle
-                .update(cx, |_, window, _| {
-                    window.remove_window();
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
                 })
                 .is_ok()
             {
@@ -374,14 +374,15 @@ impl TopBar {
         }
 
         let pos = self.record_position("network", event);
-        let width = self.config.window_width as f32;
+        let width = self.config.window_width as f32 + 72.0;
         let left_margin = (pos.click_x - width / 2.0).max(0.0).round();
-        let options = crate::build_wifi_window_options(&self.config, cx, left_margin);
         let wifi_service = self.wifi_service.clone();
-        let enabled = wifi_service
+        let (enabled, network_count) = wifi_service
             .lock()
-            .map(|service| service.is_enabled())
-            .unwrap_or(false);
+            .map(|service| (service.is_enabled(), service.get_networks().len()))
+            .unwrap_or((false, 0));
+        let options =
+            crate::build_wifi_window_options(&self.config, cx, left_margin, network_count);
 
         let open_task = cx.open_window(options, move |window, cx| {
             let wifi_service = wifi_service.clone();
