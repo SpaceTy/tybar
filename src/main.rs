@@ -1,5 +1,7 @@
 mod assets;
+mod audio;
 mod bluetooth;
+mod brightness;
 mod config;
 mod topbar;
 mod tray;
@@ -65,8 +67,10 @@ pub fn build_bluetooth_window_options(
     config: &Config,
     cx: &App,
     right_margin_override: Option<f32>,
+    flush_right: bool,
 ) -> WindowOptions {
-    let width = px(config.window_width as f32);
+    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
+    let width = px(config.window_width as f32 + fillet_extra);
     let height = px(config.window_height as f32);
     let window_size = Size { width, height };
     let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
@@ -94,6 +98,7 @@ pub fn build_bluetooth_window_options(
             show: true,
             is_resizable: true,
             is_movable: false,
+            inactive_frame_interval: None,
             ..Default::default()
         }
     } else {
@@ -127,6 +132,77 @@ pub fn build_bluetooth_window_options(
             focus: true,
             show: true,
             is_resizable: true,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn build_control_window_options(
+    cx: &App,
+    right_margin_override: Option<f32>,
+    flush_right: bool,
+) -> WindowOptions {
+    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
+    let width = px(crate::ui::control_window::CONTROL_WIDGET_WIDTH + fillet_extra);
+    let height = px(crate::ui::control_window::CONTROL_WIDGET_HEIGHT);
+    let window_size = Size { width, height };
+    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
+    let app_id = Some("com.controlwidget".to_string());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "control-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::RIGHT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = match display {
+            Some(display) => {
+                let bounds = display.visible_bounds();
+                point(
+                    bounds.right() - width - px(right_margin),
+                    bounds.top() + px(top_margin),
+                )
+            }
+            None => point(px(right_margin), px(top_margin)),
+        };
+
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            inactive_frame_interval: None,
             ..Default::default()
         }
     }
@@ -135,6 +211,13 @@ pub fn build_bluetooth_window_options(
 fn main() {
     let total_start = Instant::now();
     println!("[SPEED] tybar main() started");
+
+    let test_anim = std::env::args().any(|a| a == "--test-anim");
+    if test_anim {
+        unsafe {
+            std::env::set_var("TYBAR_TEST_ANIM", "1");
+        }
+    }
 
     let right_margin_override = parse_right_margin_arg();
 
@@ -193,6 +276,45 @@ fn main() {
         });
 
         let _ = right_margin_override;
+
+        if test_anim {
+            let bt_for_test = bluetooth_service.clone();
+            let config_for_test = config.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let handle = cx
+                    .update(|cx| {
+                        let options = build_bluetooth_window_options(
+                            &config_for_test,
+                            cx,
+                            Some(96.0),
+                            false,
+                        );
+                        cx.open_window(options, move |window, cx| {
+                            let bt = bt_for_test.clone();
+                            cx.new(move |cx| {
+                                ui::window::BluetoothWidget::new(window, cx, bt, false, true, false)
+                            })
+                        })
+                    })
+                    .await;
+                if let Ok(handle) = handle {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(700))
+                        .await;
+                    let _ = handle.update(cx, |widget, window, cx| {
+                        widget.start_close(window, cx);
+                    });
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(600))
+                        .await;
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
 
         cx.spawn(async move |_| match open_task.await {
             Ok(_) => {

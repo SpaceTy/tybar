@@ -15,12 +15,31 @@ use zbus::{Connection, Proxy};
 const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
+const DBUSMENU_INTERFACE: &str = "com.canonical.dbusmenu";
+
+#[derive(Debug, Clone)]
+pub struct TrayMenuItem {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub is_separator: bool,
+    pub checked: Option<bool>,
+    pub children: Vec<TrayMenuItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayMenu {
+    pub key: String,
+    pub x: f32,
+    pub items: Vec<TrayMenuItem>,
+}
 
 #[derive(Debug, Clone)]
 pub struct TrayItem {
     pub key: String,
     pub bus_name: String,
     pub object_path: String,
+    pub menu_path: Option<String>,
     pub title: String,
     pub icon_name: String,
     pub icon_path: Option<PathBuf>,
@@ -33,19 +52,23 @@ pub enum TrayAction {
     Activate { key: String, x: i32, y: i32 },
     SecondaryActivate { key: String, x: i32, y: i32 },
     ContextMenu { key: String, x: i32, y: i32 },
+    MenuEvent { key: String, id: i32 },
 }
 
 pub struct TrayService {
     items: Arc<Mutex<Vec<TrayItem>>>,
+    pending_menu: Arc<Mutex<Option<TrayMenu>>>,
     action_tx: mpsc::UnboundedSender<TrayAction>,
 }
 
 impl TrayService {
     pub fn new() -> Result<Self> {
         let items: Arc<Mutex<Vec<TrayItem>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_menu: Arc<Mutex<Option<TrayMenu>>> = Arc::new(Mutex::new(None));
         let (action_tx, action_rx) = mpsc::unbounded_channel();
 
         let items_clone = items.clone();
+        let pending_menu_clone = pending_menu.clone();
         thread::Builder::new()
             .name("tybar-tray".to_string())
             .spawn(move || {
@@ -59,16 +82,26 @@ impl TrayService {
                         return;
                     }
                 };
-                if let Err(err) = rt.block_on(run_tray_loop(items_clone, action_rx)) {
+                if let Err(err) =
+                    rt.block_on(run_tray_loop(items_clone, pending_menu_clone, action_rx))
+                {
                     eprintln!("Tray service stopped: {err:#}");
                 }
             })?;
 
-        Ok(Self { items, action_tx })
+        Ok(Self {
+            items,
+            pending_menu,
+            action_tx,
+        })
     }
 
     pub fn items(&self) -> Vec<TrayItem> {
         self.items.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn take_pending_menu(&self) -> Option<TrayMenu> {
+        self.pending_menu.lock().ok().and_then(|mut g| g.take())
     }
 
     pub fn activate(&self, key: &str, x: i32, y: i32) {
@@ -92,6 +125,13 @@ impl TrayService {
             key: key.to_string(),
             x,
             y,
+        });
+    }
+
+    pub fn menu_click(&self, key: &str, id: i32) {
+        let _ = self.action_tx.send(TrayAction::MenuEvent {
+            key: key.to_string(),
+            id,
         });
     }
 }
@@ -171,6 +211,7 @@ fn split_item_key(key: &str) -> (String, String) {
 
 async fn run_tray_loop(
     shared_items: Arc<Mutex<Vec<TrayItem>>>,
+    pending_menu: Arc<Mutex<Option<TrayMenu>>>,
     mut action_rx: mpsc::UnboundedReceiver<TrayAction>,
 ) -> Result<()> {
     let watcher_items = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -244,7 +285,7 @@ async fn run_tray_loop(
                 }
             }
             Some(action) = action_rx.recv() => {
-                handle_action(&conn, &item_map, action).await;
+                handle_action(&conn, &item_map, &pending_menu, action).await;
             }
             Some(msg) = name_owner_stream.next() => {
                 if let Ok((name, _old_owner, new_owner)) = msg.body().deserialize::<(String, String, String)>() {
@@ -282,14 +323,66 @@ fn publish_items(shared_items: &Arc<Mutex<Vec<TrayItem>>>, item_map: &HashMap<St
 async fn handle_action(
     conn: &Connection,
     item_map: &HashMap<String, TrayItem>,
+    pending_menu: &Arc<Mutex<Option<TrayMenu>>>,
     action: TrayAction,
 ) {
-    let (key, method, x, y) = match action {
-        TrayAction::Activate { key, x, y } => (key, "Activate", x, y),
-        TrayAction::SecondaryActivate { key, x, y } => (key, "SecondaryActivate", x, y),
-        TrayAction::ContextMenu { key, x, y } => (key, "ContextMenu", x, y),
-    };
-    let Some(item) = item_map.get(&key) else {
+    match action {
+        TrayAction::Activate { key, x, y } => {
+            call_item_method(conn, item_map, &key, "Activate", x, y).await;
+        }
+        TrayAction::SecondaryActivate { key, x, y } => {
+            call_item_method(conn, item_map, &key, "SecondaryActivate", x, y).await;
+        }
+        TrayAction::ContextMenu { key, x, y } => {
+            if let Some(item) = item_map.get(&key) {
+                if let Some(menu_path) = &item.menu_path {
+                    if let Some(menu_items) =
+                        fetch_dbusmenu_layout(conn, &item.bus_name, menu_path).await
+                    {
+                        if !menu_items.is_empty() {
+                            if let Ok(mut guard) = pending_menu.lock() {
+                                *guard = Some(TrayMenu {
+                                    key,
+                                    x: x as f32,
+                                    items: menu_items,
+                                });
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            call_item_method(conn, item_map, &key, "ContextMenu", x, y).await;
+        }
+        TrayAction::MenuEvent { key, id } => {
+            let Some(item) = item_map.get(&key) else {
+                return;
+            };
+            let Some(menu_path) = &item.menu_path else {
+                return;
+            };
+            let Ok(path) = ObjectPath::try_from(menu_path.as_str()) else {
+                return;
+            };
+            let Ok(proxy) = Proxy::new(conn, item.bus_name.as_str(), path, DBUSMENU_INTERFACE).await
+            else {
+                return;
+            };
+            let data = zbus::zvariant::Value::from("");
+            let _: Result<(), _> = proxy.call("Event", &(id, "clicked", data, 0u32)).await;
+        }
+    }
+}
+
+async fn call_item_method(
+    conn: &Connection,
+    item_map: &HashMap<String, TrayItem>,
+    key: &str,
+    method: &str,
+    x: i32,
+    y: i32,
+) {
+    let Some(item) = item_map.get(key) else {
         return;
     };
     let Ok(path) = ObjectPath::try_from(item.object_path.as_str()) else {
@@ -299,6 +392,106 @@ async fn handle_action(
         return;
     };
     let _: Result<(), _> = proxy.call(method, &(x, y)).await;
+}
+
+async fn fetch_dbusmenu_layout(
+    conn: &Connection,
+    bus_name: &str,
+    menu_path: &str,
+) -> Option<Vec<TrayMenuItem>> {
+    let path = ObjectPath::try_from(menu_path).ok()?;
+    let proxy = Proxy::new(conn, bus_name, path, DBUSMENU_INTERFACE)
+        .await
+        .ok()?;
+    let _: Result<bool, _> = proxy.call("AboutToShow", &(0i32,)).await;
+    type RawMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+    let (_rev, root): (u32, RawMenuNode) = match proxy
+        .call("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("[tray] GetLayout failed for {bus_name}{menu_path}: {err}");
+            return None;
+        }
+    };
+    let root_item = parse_menu_node_raw(root)?;
+    Some(root_item.children)
+}
+
+fn parse_menu_node_raw(
+    (id, props, children_raw): (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>),
+) -> Option<TrayMenuItem> {
+    let mut label = String::new();
+    let mut enabled = true;
+    let mut visible = true;
+    let mut is_separator = false;
+    let mut toggle_type = String::new();
+    let mut toggle_state: i32 = -1;
+
+    for (key, val) in props {
+        match key.as_str() {
+            "label" => {
+                if let Ok(s) = String::try_from(val) {
+                    label = s.replace('_', "");
+                }
+            }
+            "enabled" => {
+                if let Ok(b) = bool::try_from(val) {
+                    enabled = b;
+                }
+            }
+            "visible" => {
+                if let Ok(b) = bool::try_from(val) {
+                    visible = b;
+                }
+            }
+            "type" => {
+                if let Ok(s) = String::try_from(val) {
+                    is_separator = s == "separator";
+                }
+            }
+            "toggle-type" => {
+                if let Ok(s) = String::try_from(val) {
+                    toggle_type = s;
+                }
+            }
+            "toggle-state" => {
+                if let Ok(n) = i32::try_from(val) {
+                    toggle_state = n;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !visible {
+        return None;
+    }
+
+    let checked = if !toggle_type.is_empty() && toggle_state >= 0 {
+        Some(toggle_state == 1)
+    } else {
+        None
+    };
+
+    let mut children = Vec::new();
+    for child in children_raw {
+        if let Ok(raw) = <(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>::try_from(child) {
+            if let Some(item) = parse_menu_node_raw(raw) {
+                children.push(item);
+            }
+        }
+    }
+
+    Some(TrayMenuItem {
+        id,
+        label,
+        enabled,
+        is_separator,
+        checked,
+        children,
+    })
 }
 
 async fn fetch_tray_item(conn: &Connection, key: &str) -> Option<TrayItem> {
@@ -322,6 +515,7 @@ async fn fetch_tray_item(conn: &Connection, key: &str) -> Option<TrayItem> {
     let status = get_string_prop(&props, "Status")
         .await
         .unwrap_or_else(|| "Active".to_string());
+    let menu_path = get_object_path_prop(&props, "Menu").await;
 
     let display_title = if !title.is_empty() { title } else { id };
     let icon_path = resolve_icon_path(&icon_name, &icon_theme_path);
@@ -335,12 +529,24 @@ async fn fetch_tray_item(conn: &Connection, key: &str) -> Option<TrayItem> {
         key: key.to_string(),
         bus_name,
         object_path,
+        menu_path,
         title: display_title,
         icon_name,
         icon_path,
         icon_pixmap,
         status,
     })
+}
+
+async fn get_object_path_prop(props: &Proxy<'_>, prop: &str) -> Option<String> {
+    let val: OwnedValue = props.call("Get", &(ITEM_INTERFACE, prop)).await.ok()?;
+    let path = zbus::zvariant::OwnedObjectPath::try_from(val).ok()?;
+    let s = path.as_str();
+    if s.is_empty() || s == "/" {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 async fn get_string_prop(props: &Proxy<'_>, prop: &str) -> Option<String> {
@@ -367,8 +573,51 @@ async fn get_icon_pixmap(props: &Proxy<'_>) -> Option<Arc<RenderImage>> {
     }
 
     let img_buf = RgbaImage::from_raw(width as u32, height as u32, bgra)?;
-    let frame = Frame::new(img_buf);
+    let centered = trim_and_center(img_buf);
+    let frame = Frame::new(centered);
     Some(Arc::new(RenderImage::new([frame])))
+}
+
+/// Crops transparent margins around the visible artwork and re-centers it in a square canvas.
+fn trim_and_center(img: RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in 0..h {
+        for x in 0..w {
+            if img.get_pixel(x, y)[3] > 8 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                found = true;
+            }
+        }
+    }
+
+    if !found {
+        return img;
+    }
+
+    let crop_w = max_x - min_x + 1;
+    let crop_h = max_y - min_y + 1;
+    let side = crop_w.max(crop_h);
+    let mut out = RgbaImage::new(side, side);
+    let dst_x = (side - crop_w) / 2;
+    let dst_y = (side - crop_h) / 2;
+
+    for y in 0..crop_h {
+        for x in 0..crop_w {
+            let p = *img.get_pixel(min_x + x, min_y + y);
+            out.put_pixel(dst_x + x, dst_y + y, p);
+        }
+    }
+
+    out
 }
 
 fn resolve_icon_path(icon_name: &str, theme_path: &str) -> Option<PathBuf> {

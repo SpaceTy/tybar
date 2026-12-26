@@ -32,6 +32,28 @@ impl AssetSource for Assets {
             "icons/camera-video.svg" => {
                 Some(include_bytes!("../assets/icons/camera-video.svg").as_slice())
             }
+            "icons/display-brightness.svg" => {
+                Some(include_bytes!("../assets/icons/display-brightness.svg").as_slice())
+            }
+            "icons/audio-volume-high.svg" => {
+                Some(include_bytes!("../assets/icons/audio-volume-high.svg").as_slice())
+            }
+            "icons/audio-volume-muted.svg" => {
+                Some(include_bytes!("../assets/icons/audio-volume-muted.svg").as_slice())
+            }
+            "icons/audio-input-microphone.svg" => {
+                Some(include_bytes!("../assets/icons/audio-input-microphone.svg").as_slice())
+            }
+            "icons/microphone-sensitivity-muted.svg" => {
+                Some(include_bytes!("../assets/icons/microphone-sensitivity-muted.svg").as_slice())
+            }
+            "icons/power.svg" => Some(include_bytes!("../assets/icons/power.svg").as_slice()),
+            "icons/corner-left.svg" => {
+                Some(include_bytes!("../assets/icons/corner-left.svg").as_slice())
+            }
+            "icons/corner-right.svg" => {
+                Some(include_bytes!("../assets/icons/corner-right.svg").as_slice())
+            }
             _ => None,
         };
 

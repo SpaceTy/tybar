@@ -7,16 +7,18 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
-    point, prelude::*, px, rgb, rgba, App, AppContext, Bounds, Context, FontWeight, MouseButton,
-    MouseDownEvent, ScrollEvent, SharedString, Size, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, svg, App, AppContext,
+    Bounds, Context, FontWeight, MouseButton, MouseDownEvent, ScrollEvent, SharedString, Size,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use serde::Serialize;
 
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
-use crate::tray::{TrayItem, TrayService};
+use crate::tray::{TrayItem, TrayMenu, TrayService};
+use crate::ui::control_window::{ControlWidget, CONTROL_WIDGET_WIDTH};
 use crate::ui::window::BluetoothWidget;
+use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
 const BAR_HEIGHT: f32 = 28.0;
 const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
@@ -68,6 +70,8 @@ pub struct TopBar {
     prev_cpu: Option<(u64, u64)>,
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
+    control_window: Option<WindowHandle<ControlWidget>>,
+    tray_menu_window: Option<WindowHandle<TrayMenuPopup>>,
     bluetooth_service: Arc<Mutex<BluetoothService>>,
     tray_service: Option<Arc<TrayService>>,
     config: Config,
@@ -93,6 +97,8 @@ impl TopBar {
             prev_cpu: read_cpu_times(),
             hovered: None,
             bt_window: None,
+            control_window: None,
+            tray_menu_window: None,
             bluetooth_service,
             tray_service,
             config,
@@ -243,8 +249,8 @@ impl TopBar {
     fn toggle_bluetooth_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if let Some(handle) = self.bt_window.take() {
             if handle
-                .update(cx, |_, window, _| {
-                    window.remove_window();
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
                 })
                 .is_ok()
             {
@@ -253,9 +259,16 @@ impl TopBar {
         }
 
         let pos = self.record_position("bluetooth", event);
-        let width = self.config.window_width as f32;
-        let right_margin = (pos.right_distance - width / 2.0).max(0.0).round();
-        let options = crate::build_bluetooth_window_options(&self.config, cx, Some(right_margin));
+        let width = self.config.window_width as f32 + 72.0;
+        let raw_right_margin = pos.right_distance - width / 2.0;
+        let flush_right = raw_right_margin <= 0.0;
+        let right_margin = raw_right_margin.max(0.0).round();
+        let options = crate::build_bluetooth_window_options(
+            &self.config,
+            cx,
+            Some(right_margin),
+            flush_right,
+        );
         let bluetooth_service = self.bluetooth_service.clone();
         let bt_enabled = self.config.enable_bluetooth_functionality;
         let powered = bluetooth_service
@@ -266,13 +279,146 @@ impl TopBar {
         let open_task = cx.open_window(options, move |window, cx| {
             let bluetooth_service = bluetooth_service.clone();
             cx.new(move |cx| {
-                BluetoothWidget::new(window, cx, bluetooth_service, bt_enabled, powered)
+                BluetoothWidget::new(window, cx, bluetooth_service, bt_enabled, powered, flush_right)
             })
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
                 let _ = this.update(cx, |this, _| {
                     this.bt_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_control_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.control_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("exit", event);
+        let raw_right_margin = pos.right_distance - (CONTROL_WIDGET_WIDTH + 72.0) / 2.0;
+        let flush_right = raw_right_margin <= 0.0;
+        let right_margin = raw_right_margin.max(0.0).round();
+        let options = crate::build_control_window_options(cx, Some(right_margin), flush_right);
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| ControlWidget::new(window, cx, flush_right))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.control_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_tray_menu(&mut self, menu: TrayMenu, bar_width: f32, cx: &mut Context<Self>) {
+        if let Some(handle) = self.tray_menu_window.take() {
+            let mut same_menu = false;
+            let _ = handle.update(cx, |popup, window, cx| {
+                same_menu = popup.menu.key == menu.key;
+                popup.start_close(window, cx);
+            });
+            if same_menu {
+                return;
+            }
+        }
+
+        let Some(tray_service) = self.tray_service.clone() else {
+            return;
+        };
+
+        let fillet_size = 36.0_f32;
+        let menu_width = 220.0_f32;
+        let window_width = menu_width + fillet_size * 2.0;
+        let row_height = 36.0_f32;
+        let sep_height = 11.0_f32;
+        let gap_height = if menu.items.len() > 1 {
+            (menu.items.len() - 1) as f32 * 2.0
+        } else {
+            0.0
+        };
+        let content_height: f32 = menu
+            .items
+            .iter()
+            .map(|item| if item.is_separator { sep_height } else { row_height })
+            .sum();
+        let menu_height = (content_height + gap_height + 24.0).clamp(48.0, 480.0);
+        let right_margin = (bar_width - menu.x - window_width / 2.0)
+            .max(0.0)
+            .round();
+
+        let window_size = Size {
+            width: px(window_width),
+            height: px(menu_height),
+        };
+        let options = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            WindowOptions {
+                titlebar: None,
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: window_size,
+                })),
+                app_id: Some("tybar-tray-menu".to_string()),
+                window_background: WindowBackgroundAppearance::Transparent,
+                kind: WindowKind::LayerShell(LayerShellOptions {
+                    namespace: "tybar-tray-menu".to_string(),
+                    layer: Layer::Overlay,
+                    anchor: Anchor::TOP | Anchor::RIGHT,
+                    exclusive_zone: Some(px(0.)),
+                    margin: Some((px(0.), px(right_margin), px(0.), px(0.))),
+                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
+                is_resizable: false,
+                is_movable: false,
+                inactive_frame_interval: None,
+                ..Default::default()
+            }
+        } else {
+            WindowOptions {
+                titlebar: None,
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(menu.x), px(BAR_HEIGHT + 2.0)),
+                    size: window_size,
+                })),
+                app_id: Some("tybar-tray-menu".to_string()),
+                window_background: WindowBackgroundAppearance::Transparent,
+                focus: true,
+                show: true,
+                is_resizable: false,
+                inactive_frame_interval: None,
+                ..Default::default()
+            }
+        };
+
+        let open_task = cx.open_window(options, move |_window, cx| {
+            cx.new(|_| TrayMenuPopup {
+                menu,
+                tray_service,
+                hovered_id: None,
+                was_hovered: false,
+                close_started: None,
+                menu_height,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.tray_menu_window = Some(handle);
                 });
             }
         })
@@ -561,13 +707,37 @@ impl Render for TopBar {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if let Some(handle) = this.tray_menu_window.take() {
+                                if handle
+                                    .update(cx, |popup, window, cx| {
+                                        popup.start_close(window, cx);
+                                    })
+                                    .is_ok()
+                                {
+                                    return;
+                                }
+                            }
                             if let Some(tray) = &this.tray_service {
-                                tray.context_menu(
-                                    &key_right,
-                                    event.position.x.as_f32() as i32,
-                                    event.position.y.as_f32() as i32,
-                                );
+                                let x = event.position.x.as_f32() as i32;
+                                let y = event.position.y.as_f32() as i32;
+                                tray.context_menu(&key_right, x, y);
+                                let tray_clone = tray.clone();
+                                let bar_width = this.bar_width;
+                                cx.spawn(async move |this, cx| {
+                                    for _ in 0..40 {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(25))
+                                            .await;
+                                        if let Some(menu) = tray_clone.take_pending_menu() {
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.open_tray_menu(menu, bar_width, cx);
+                                            });
+                                            break;
+                                        }
+                                    }
+                                })
+                                .detach();
                             }
                         }),
                     )
@@ -744,13 +914,22 @@ impl Render for TopBar {
 
         // Right: exit
         let exit = self
-            .module_pill("exit", Some(("", 0xf38ba8)), "", 16.0, cx)
+            .module_pill("exit", None, "", 16.0, cx)
+            .justify_center()
+            .px(px(0.))
+            .py(px(0.))
+            .size(px(24.))
             .mr(px(8.))
+            .child(
+                gpui::svg()
+                    .path("icons/power.svg")
+                    .size(px(15.))
+                    .text_color(rgb(0xf38ba8)),
+            )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("exit", event);
-                    spawn_detached("control-widget", &[]);
+                cx.listener(|this, event, _, cx| {
+                    this.toggle_control_widget(event, cx);
                 }),
             )
             .on_mouse_down(
@@ -762,6 +941,34 @@ impl Render for TopBar {
             );
 
         // Root bar container
+        let mut elements: HashMap<&'static str, gpui::AnyElement> = HashMap::new();
+        elements.insert("appmenu", appmenu.into_any_element());
+        elements.insert("workspaces", ws_row.into_any_element());
+        elements.insert("language", lang.into_any_element());
+        elements.insert("network", network.into_any_element());
+        elements.insert("tray", tray_row.into_any_element());
+        elements.insert("updates", updates.into_any_element());
+        elements.insert("audio", audio.into_any_element());
+        elements.insert("bluetooth", bluetooth.into_any_element());
+        elements.insert("battery", battery.into_any_element());
+        elements.insert("hardware", hardware.into_any_element());
+        elements.insert("clock", clock.into_any_element());
+        elements.insert("exit", exit.into_any_element());
+
+        let mut left_row = div().flex().flex_row().items_center().gap(px(2.));
+        for name in &self.config.layout.left {
+            if let Some(el) = elements.remove(name.as_str()) {
+                left_row = left_row.child(el);
+            }
+        }
+
+        let mut right_row = div().flex().flex_row().items_center().gap(px(2.));
+        for name in &self.config.layout.right {
+            if let Some(el) = elements.remove(name.as_str()) {
+                right_row = right_row.child(el);
+            }
+        }
+
         div()
             .flex()
             .flex_row()
@@ -771,36 +978,145 @@ impl Render for TopBar {
             .h(px(BAR_HEIGHT))
             .pl(px(10.))
             .pr(px(4.))
-            .bg(rgba(0x00000066))
+            .bg(rgba(0x000000d9))
             .font_family("Fira Sans")
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(0xffffff))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(appmenu)
-                    .child(ws_row)
-                    .child(lang)
-                    .child(network),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(tray_row)
-                    .child(updates)
-                    .child(audio)
-                    .child(bluetooth)
-                    .child(battery)
-                    .child(hardware)
-                    .child(clock)
-                    .child(exit),
-            )
+            .child(left_row)
+            .child(right_row)
+    }
+}
+
+struct TrayMenuPopup {
+    menu: TrayMenu,
+    tray_service: Arc<TrayService>,
+    hovered_id: Option<i32>,
+    was_hovered: bool,
+    close_started: Option<Instant>,
+    menu_height: f32,
+}
+
+impl TrayMenuPopup {
+    pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_started.is_some() {
+            return;
+        }
+        self.close_started = Some(Instant::now());
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(WIDGET_CLOSE_DURATION)
+                .await;
+            let _ = this.update_in(cx, |_this, window, _cx| {
+                window.remove_window();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for TrayMenuPopup {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = div()
+            .id("tray-menu-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .p(px(8.))
+            .gap(px(2.))
+            .rounded_b(px(12.))
+            .bg(rgba(0x000000d9))
+            .text_sm()
+            .text_color(rgb(0xffffff));
+
+        for item in &self.menu.items {
+            if item.is_separator {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .h(px(1.))
+                        .my(px(4.))
+                        .bg(rgba(0xffffff33)),
+                );
+                continue;
+            }
+
+            let id = item.id;
+            let enabled = item.enabled;
+            let is_hovered = enabled && self.hovered_id == Some(id);
+            let menu_key = self.menu.key.clone();
+            let prefix = match item.checked {
+                Some(true) => "✓ ",
+                Some(false) => "   ",
+                None => "",
+            };
+            let label = format!("{prefix}{}", item.label);
+
+            let mut row = div()
+                .id(("tray-menu-item", id as usize))
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .px(px(12.))
+                .py(px(6.))
+                .rounded_sm()
+                .bg(if is_hovered {
+                    rgba(0xffffff1a)
+                } else {
+                    rgba(0x00000000)
+                })
+                .text_color(if enabled {
+                    rgb(0xffffff)
+                } else {
+                    rgba(0xffffff66)
+                })
+                .child(label);
+
+            if enabled {
+                row = row
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered_id = Some(id);
+                        } else if this.hovered_id == Some(id) {
+                            this.hovered_id = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.tray_service.menu_click(&menu_key, id);
+                            this.start_close(window, cx);
+                        }),
+                    );
+            }
+
+            body = body.child(row);
+        }
+
+        let animated = wrap_widget_animation_with_corners(
+            "tray-menu",
+            self.close_started.is_some(),
+            self.menu_height,
+            false,
+            body,
+        );
+
+        div()
+            .id("tray-menu-popup")
+            .size_full()
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                if *hovered {
+                    this.was_hovered = true;
+                } else if this.was_hovered {
+                    this.start_close(window, cx);
+                }
+            }))
+            .child(animated)
     }
 }
 

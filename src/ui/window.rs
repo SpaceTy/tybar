@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, rgba, svg, App, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
-    MouseUpEvent, Render, Subscription, Window,
+    div, linear_color_stop, linear_gradient, px, rgb, rgba, svg, App, ClickEvent, Context,
+    FontWeight, MouseButton, MouseDownEvent, MouseUpEvent, Render, Subscription, Window,
 };
 use bluer::Address;
 
 use crate::bluetooth::{BluetoothDevice, BluetoothService};
 use crate::ui::device_row::{render_device_row, render_switch};
+use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
 const HEADER_HEIGHT: f32 = 50.0;
 
@@ -23,6 +24,8 @@ pub struct BluetoothWidget {
     swipe_start: Option<(f32, Instant)>,
     swipe_ignore: bool,
     was_active: bool,
+    close_started: Option<Instant>,
+    flush_right: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -57,6 +60,7 @@ impl BluetoothWidget {
         bluetooth_service: Arc<Mutex<BluetoothService>>,
         bluetooth_enabled: bool,
         powered: bool,
+        flush_right: bool,
     ) -> Self {
         let mut this = Self {
             bluetooth_service,
@@ -68,6 +72,8 @@ impl BluetoothWidget {
             swipe_start: None,
             swipe_ignore: false,
             was_active: window.is_window_active(),
+            close_started: None,
+            flush_right,
             _subscriptions: Vec::new(),
         };
 
@@ -82,9 +88,12 @@ impl BluetoothWidget {
             }
 
             println!("Focus left window");
-            if this.mouse_down {
-                println!("Click in progress - delaying auto close");
+            if !this.mouse_down {
+                println!("Closing window");
+                this.start_close(window, cx);
+                return;
             }
+            println!("Click in progress - delaying auto close");
 
             cx.spawn_in(window, async move |this, cx| {
                 for _ in 0..10 {
@@ -92,13 +101,13 @@ impl BluetoothWidget {
                         .timer(Duration::from_millis(50))
                         .await;
 
-                    let should_stop = match this.update_in(cx, |this, window, _cx| {
+                    let should_stop = match this.update_in(cx, |this, window, cx| {
                         if window.is_window_active() {
                             return true;
                         }
                         if !this.mouse_down {
                             println!("Closing window");
-                            window.remove_window();
+                            this.start_close(window, cx);
                             return true;
                         }
                         false
@@ -126,6 +135,24 @@ impl BluetoothWidget {
         .detach();
 
         this
+    }
+
+    pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_started.is_some() {
+            return;
+        }
+        self.close_started = Some(Instant::now());
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(WIDGET_CLOSE_DURATION)
+                .await;
+            let _ = this.update_in(cx, |_this, window, _cx| {
+                window.remove_window();
+            });
+        })
+        .detach();
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -348,10 +375,10 @@ impl BluetoothWidget {
             .child(icon_button(
                 "close-button",
                 "icons/close.svg",
-                |_: &ClickEvent, window, _cx| {
+                cx.listener(|this, _: &ClickEvent, window, cx| {
                     println!("Closing window");
-                    window.remove_window();
-                },
+                    this.start_close(window, cx);
+                }),
             ))
     }
 
@@ -393,7 +420,7 @@ impl BluetoothWidget {
             .children(rows)
     }
 
-    fn finish_pointer(&mut self, y: f32, window: &mut Window) {
+    fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
 
         let Some((start_y, started_at)) = self.swipe_start.take() else {
@@ -411,20 +438,23 @@ impl BluetoothWidget {
         let swipe_time = started_at.elapsed().as_secs_f64();
         if swipe_distance > 150.0 && swipe_time < 0.5 {
             println!("Swipe up detected - closing");
-            window.remove_window();
+            self.start_close(window, cx);
         }
     }
 }
 
 impl Render for BluetoothWidget {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = div()
             .id("root")
-            .size_full()
+            .flex_1()
+            .h_full()
             .flex()
             .flex_col()
             .gap(px(4.))
             .p(px(8.))
+            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
+            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
             .bg(rgba(0x000000d9))
             .text_color(rgb(0xffffff))
             .text_sm()
@@ -442,8 +472,8 @@ impl Render for BluetoothWidget {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, _cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window);
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
                 }),
             )
             .on_mouse_up_out(
@@ -456,6 +486,14 @@ impl Render for BluetoothWidget {
             )
             .child(self.render_header(cx))
             .child(div().h(px(1.)).w_full().bg(rgba(0xffffff33)))
-            .child(self.render_device_list(cx))
+            .child(self.render_device_list(cx));
+
+        wrap_widget_animation_with_corners(
+            "bluetooth-widget",
+            self.close_started.is_some(),
+            window.viewport_size().height.as_f32(),
+            self.flush_right,
+            body,
+        )
     }
 }
