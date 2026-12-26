@@ -2,18 +2,22 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, prelude::*, px, rgb, rgba, App, AppContext, Bounds, Context, FontWeight, MouseButton,
     MouseDownEvent, ScrollEvent, SharedString, Size, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
-use gpui_platform::application;
 use serde::Serialize;
 
-const BAR_HEIGHT: f32 = 30.0;
+use crate::bluetooth::BluetoothService;
+use crate::config::Config;
+use crate::ui::window::BluetoothWidget;
+
+const BAR_HEIGHT: f32 = 28.0;
 const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,58 +58,136 @@ struct BarState {
     clock: String,
 }
 
-struct TopBar {
+pub struct TopBar {
     state: BarState,
     hardware_expanded: bool,
     bar_width: f32,
     positions: HashMap<String, ElementPosition>,
     prev_cpu: Option<(u64, u64)>,
     hovered: Option<String>,
+    bt_window: Option<WindowHandle<BluetoothWidget>>,
+    bluetooth_service: Arc<Mutex<BluetoothService>>,
+    config: Config,
 }
 
 impl TopBar {
-    fn new(bar_width: f32, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
-            state: BarState::default(),
+    pub fn new(
+        bar_width: f32,
+        start: Instant,
+        bluetooth_service: Arc<Mutex<BluetoothService>>,
+        config: Config,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let this = Self {
+            state: BarState {
+                clock: read_clock(),
+                ..Default::default()
+            },
             hardware_expanded: false,
             bar_width,
             positions: HashMap::new(),
             prev_cpu: read_cpu_times(),
             hovered: None,
+            bt_window: None,
+            bluetooth_service,
+            config,
         };
-        this.refresh_fast();
-        this.refresh_slow();
 
-        // Fast poll (1s): clock, niri workspaces/layout, volume, cpu/mem
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(1))
-                .await;
-            let ok = this
-                .update(cx, |this, cx| {
-                    this.refresh_fast();
-                    cx.notify();
-                })
-                .is_ok();
-            if !ok {
-                break;
+        // Fast poll (1s, immediate first run): clock, niri workspaces/layout, volume, cpu/mem
+        let initial_prev_cpu = this.prev_cpu;
+        cx.spawn(async move |this, cx| {
+            let mut prev_cpu = initial_prev_cpu;
+            let mut first = true;
+            loop {
+                let poll_start = Instant::now();
+                let (clock, workspaces, language, (vol, muted), cpu_pct, mem_pct, next_prev) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let clock = read_clock();
+                        let workspaces = read_niri_workspaces();
+                        let language = read_niri_language();
+                        let vol = read_volume();
+                        let mut p = prev_cpu;
+                        let cpu_pct = read_cpu_usage(&mut p);
+                        let mem_pct = read_mem_usage();
+                        (clock, workspaces, language, vol, cpu_pct, mem_pct, p)
+                    })
+                    .await;
+                if first {
+                    println!(
+                        "[SPEED] first fast poll took {:.2?} (t+{:.2?})",
+                        poll_start.elapsed(),
+                        start.elapsed()
+                    );
+                    first = false;
+                }
+                prev_cpu = next_prev;
+                let ok = this
+                    .update(cx, |this, cx| {
+                        this.state.clock = clock;
+                        this.state.workspaces = workspaces;
+                        this.state.language = language;
+                        this.state.volume_pct = vol;
+                        this.state.volume_muted = muted;
+                        this.state.cpu_pct = cpu_pct;
+                        this.state.mem_pct = mem_pct;
+                        this.prev_cpu = prev_cpu;
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
             }
         })
         .detach();
 
-        // Medium poll (5s): network, battery, power, bluetooth
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(5))
-                .await;
-            let ok = this
-                .update(cx, |this, cx| {
-                    this.refresh_slow();
-                    cx.notify();
-                })
-                .is_ok();
-            if !ok {
-                break;
+        // Medium poll (5s, immediate first run): network, battery, power, disk, bluetooth
+        cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                let poll_start = Instant::now();
+                let ((net, connected), bt_status, (pct, charging, plugged), disk_pct, power_watts) =
+                    cx.background_executor()
+                        .spawn(async move {
+                            let net = read_network();
+                            let bt = read_bluetooth_status();
+                            let bat = read_battery();
+                            let disk = read_disk_usage();
+                            let power = read_power_watts();
+                            (net, bt, bat, disk, power)
+                        })
+                        .await;
+                if first {
+                    println!(
+                        "[SPEED] first slow poll took {:.2?} (t+{:.2?})",
+                        poll_start.elapsed(),
+                        start.elapsed()
+                    );
+                    first = false;
+                }
+                let ok = this
+                    .update(cx, |this, cx| {
+                        this.state.network = net;
+                        this.state.network_connected = connected;
+                        this.state.bt_status = bt_status;
+                        this.state.battery_pct = pct;
+                        this.state.battery_charging = charging;
+                        this.state.battery_plugged = plugged;
+                        this.state.disk_pct = disk_pct;
+                        this.state.power_watts = power_watts;
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(5))
+                    .await;
             }
         })
         .detach();
@@ -134,30 +216,6 @@ impl TopBar {
         this
     }
 
-    fn refresh_fast(&mut self) {
-        self.state.clock = read_clock();
-        self.state.workspaces = read_niri_workspaces();
-        self.state.language = read_niri_language();
-        let (vol, muted) = read_volume();
-        self.state.volume_pct = vol;
-        self.state.volume_muted = muted;
-        self.state.cpu_pct = read_cpu_usage(&mut self.prev_cpu);
-        self.state.mem_pct = read_mem_usage();
-    }
-
-    fn refresh_slow(&mut self) {
-        let (net, connected) = read_network();
-        self.state.network = net;
-        self.state.network_connected = connected;
-        self.state.bt_status = read_bluetooth_status();
-        let (pct, charging, plugged) = read_battery();
-        self.state.battery_pct = pct;
-        self.state.battery_charging = charging;
-        self.state.battery_plugged = plugged;
-        self.state.disk_pct = read_disk_usage();
-        self.state.power_watts = read_power_watts();
-    }
-
     fn record_position(&mut self, name: &str, event: &MouseDownEvent) -> ElementPosition {
         let click_x = event.position.x.as_f32();
         let click_y = event.position.y.as_f32();
@@ -174,10 +232,43 @@ impl TopBar {
         pos
     }
 
-    fn spawn_centered_widget(&mut self, name: &str, cmd: &str, widget_width: f32, event: &MouseDownEvent) {
-        let pos = self.record_position(name, event);
-        let right_margin = (pos.right_distance - widget_width / 2.0).max(0.0).round() as i32;
-        spawn_detached(cmd, &["--right-margin", &right_margin.to_string()]);
+    fn toggle_bluetooth_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.bt_window.take() {
+            if handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("bluetooth", event);
+        let width = self.config.window_width as f32;
+        let right_margin = (pos.right_distance - width / 2.0).max(0.0).round();
+        let options = crate::build_bluetooth_window_options(&self.config, cx, Some(right_margin));
+        let bluetooth_service = self.bluetooth_service.clone();
+        let bt_enabled = self.config.enable_bluetooth_functionality;
+        let powered = bluetooth_service
+            .lock()
+            .map(|service| service.is_powered())
+            .unwrap_or(false);
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            let bluetooth_service = bluetooth_service.clone();
+            cx.new(move |cx| {
+                BluetoothWidget::new(window, cx, bluetooth_service, bt_enabled, powered)
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.bt_window = Some(handle);
+                });
+            }
+        })
+        .detach();
     }
 
     fn module_pill(
@@ -205,9 +296,9 @@ impl TopBar {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(5.))
-            .px(px(6.))
-            .py(px(2.))
+            .gap(px(6.))
+            .px(px(5.))
+            .py(px(1.))
             .rounded(px(15.))
             .cursor_pointer()
             .bg(bg)
@@ -247,7 +338,7 @@ impl Render for TopBar {
         // Left: app menu icon
         let appmenu = self
             .module_pill("appmenu", Some(("", 0xf38ba8)), "", 22.0, cx)
-            .mr(px(4.))
+            .mr(px(0.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, _| {
@@ -339,6 +430,7 @@ impl Render for TopBar {
         // Left: language
         let lang = self
             .module_pill("language", None, s.language.clone(), 14.0, cx)
+            .px(px(2.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, _| {
@@ -356,6 +448,8 @@ impl Render for TopBar {
         // Left: network
         let network = if s.network_connected {
             self.module_pill("network", Some(("", 0xcdd6f4)), s.network.clone(), 14.0, cx)
+                .gap(px(8.))
+                .px(px(2.))
         } else {
             self.module_pill("network", None, "Disconnected ⚠", 14.0, cx)
         }
@@ -433,13 +527,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, _| {
-                    this.spawn_centered_widget(
-                        "bluetooth",
-                        "bluetooth-widget",
-                        BLUETOOTH_WIDGET_WIDTH,
-                        event,
-                    );
+                cx.listener(|this, event, _, cx| {
+                    this.toggle_bluetooth_widget(event, cx);
                 }),
             );
 
@@ -448,24 +537,26 @@ impl Render for TopBar {
             ("", 0xa6e3a1)
         } else if s.battery_plugged {
             ("", 0xa6e3a1)
-        } else if s.battery_pct <= 15 {
+        } else if s.battery_pct <= 20 {
             ("", 0xf38ba8)
-        } else if s.battery_pct <= 30 {
+        } else if s.battery_pct <= 40 {
             ("", 0xfab387)
         } else if s.battery_pct <= 60 {
             ("", 0xf9e2af)
-        } else if s.battery_pct <= 85 {
+        } else if s.battery_pct <= 80 {
             ("", 0xa6e3a1)
         } else {
             ("", 0xa6e3a1)
         };
-        let battery = self.module_pill(
-            "battery",
-            Some((bat_icon, bat_color)),
-            format!("{}%", s.battery_pct),
-            14.0,
-            cx,
-        );
+        let battery = self
+            .module_pill(
+                "battery",
+                Some((bat_icon, bat_color)),
+                format!("{}%", s.battery_pct),
+                14.0,
+                cx,
+            )
+            .gap(px(10.));
 
         // Right: group/hardware drawer
         let hw_hovered = self.hovered.as_deref() == Some("hardware");
@@ -547,7 +638,7 @@ impl Render for TopBar {
         // Right: exit
         let exit = self
             .module_pill("exit", Some(("", 0xf38ba8)), "", 16.0, cx)
-            .mr(px(12.))
+            .mr(px(8.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, _| {
@@ -571,7 +662,8 @@ impl Render for TopBar {
             .justify_between()
             .w_full()
             .h(px(BAR_HEIGHT))
-            .px(px(6.))
+            .pl(px(10.))
+            .pr(px(4.))
             .bg(rgba(0x00000066))
             .font_family("Fira Sans")
             .font_weight(FontWeight::SEMIBOLD)
@@ -581,7 +673,7 @@ impl Render for TopBar {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(appmenu)
                     .child(ws_row)
                     .child(lang)
@@ -592,7 +684,7 @@ impl Render for TopBar {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(updates)
                     .child(audio)
                     .child(bluetooth)
@@ -893,7 +985,7 @@ fn read_updates_count() -> u32 {
         .unwrap_or(0)
 }
 
-fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
+pub fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
     let bar_width = cx
         .primary_display()
         .or_else(|| cx.displays().into_iter().next())
@@ -948,17 +1040,4 @@ fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
     (options, bar_width)
 }
 
-fn main() {
-    application().run(move |cx| {
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
 
-        let (options, bar_width) = build_bar_options(cx);
-        cx.open_window(options, move |_, cx| cx.new(|cx| TopBar::new(bar_width, cx)))
-            .detach();
-    });
-}

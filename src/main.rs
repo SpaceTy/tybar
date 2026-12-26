@@ -1,6 +1,7 @@
 mod assets;
 mod bluetooth;
 mod config;
+mod topbar;
 mod ui;
 
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,6 @@ use gpui_platform::application;
 use crate::assets::Assets;
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
-use crate::ui::window::BluetoothWidget;
 
 const MIN_EDGE_MARGIN: f32 = 24.0;
 const RIGHT_MARGIN_RATIO: f32 = 0.10;
@@ -59,7 +59,11 @@ fn compute_margins(cx: &App, right_margin_override: Option<f32>) -> (f32, f32) {
     (top_margin, right_margin)
 }
 
-fn build_window_options(config: &Config, cx: &App, right_margin_override: Option<f32>) -> WindowOptions {
+pub fn build_bluetooth_window_options(
+    config: &Config,
+    cx: &App,
+    right_margin_override: Option<f32>,
+) -> WindowOptions {
     let width = px(config.window_width as f32);
     let height = px(config.window_height as f32);
     let window_size = Size { width, height };
@@ -128,7 +132,7 @@ fn build_window_options(config: &Config, cx: &App, right_margin_override: Option
 
 fn main() {
     let total_start = Instant::now();
-    println!("[SPEED] main() started");
+    println!("[SPEED] tybar main() started");
 
     let right_margin_override = parse_right_margin_arg();
 
@@ -144,10 +148,6 @@ fn main() {
         eprintln!("Failed to initialize Bluetooth service: {}", e);
         panic!("Bluetooth service init failed");
     })));
-    let powered = bluetooth_service
-        .lock()
-        .map(|service| service.is_powered())
-        .unwrap_or(false);
     println!(
         "[SPEED] BluetoothService::new() took: {:.2?}",
         bt_start.elapsed()
@@ -157,9 +157,6 @@ fn main() {
     let app_run_start = Instant::now();
 
     application().with_assets(Assets).run(move |cx| {
-        let activate_start = Instant::now();
-        println!("[SPEED] connect_activate() callback started");
-
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -167,34 +164,37 @@ fn main() {
         })
         .detach();
 
-        let options = build_window_options(&config, cx, right_margin_override);
-        let bt_enabled = config.enable_bluetooth_functionality;
+        let (options, bar_width) = topbar::build_bar_options(cx);
         let open_start = Instant::now();
-        let open_task = cx.open_window(options, move |window, cx| {
-            let bluetooth_service = bluetooth_service.clone();
-            cx.new(move |cx| {
-                BluetoothWidget::new(window, cx, bluetooth_service, bt_enabled, powered)
+        let bluetooth_service_for_bar = bluetooth_service.clone();
+        let config_for_bar = config.clone();
+        let open_task = cx.open_window(options, move |_, cx| {
+            cx.new(|cx| {
+                topbar::TopBar::new(
+                    bar_width,
+                    total_start,
+                    bluetooth_service_for_bar,
+                    config_for_bar,
+                    cx,
+                )
             })
         });
 
-        cx.spawn(async move |cx| match open_task.await {
+        let _ = right_margin_override;
+
+        cx.spawn(async move |_| match open_task.await {
             Ok(_) => {
                 println!(
-                    "[SPEED] window opened in {:.2?}",
-                    open_start.elapsed()
+                    "[SPEED] window opened in {:.2?} (t+{:.2?})",
+                    open_start.elapsed(),
+                    total_start.elapsed()
                 );
-                cx.update(|cx| cx.activate(true));
             }
             Err(error) => {
-                eprintln!("Failed to open window: {error:#}");
+                eprintln!("Failed to open tybar window: {error:#}");
             }
         })
         .detach();
-
-        println!(
-            "[SPEED] Total activate time: {:.2?}",
-            activate_start.elapsed()
-        );
     });
 
     println!("[SPEED] app.run() took: {:.2?}", app_run_start.elapsed());
