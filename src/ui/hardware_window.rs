@@ -637,11 +637,13 @@ impl HardwareWidget {
 
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
-        let Some((start_y, started_at)) = self.swipe_start.take() else {
+        let Some((start_y, _started_at)) = self.swipe_start.take() else {
             return;
         };
-        if start_y - y > 120.0 && started_at.elapsed().as_secs_f64() < 0.5 {
+        if crate::ui::finish_swipe_close(start_y, y) {
             self.start_close(window, cx);
+        } else {
+            cx.notify();
         }
     }
 }
@@ -746,6 +748,19 @@ impl Render for HardwareWidget {
                     this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
                 }),
             )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let Some((start_y, _)) = this.swipe_start else {
+                    return;
+                };
+                let y = event.position.y.as_f32();
+                let h = window.viewport_size().height.as_f32();
+                if crate::ui::update_swipe_close_drag(start_y, y, h) {
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
@@ -754,9 +769,8 @@ impl Render for HardwareWidget {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
-                    this.mouse_down = false;
-                    this.swipe_start = None;
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
                 }),
             )
             .when(self.cpu_expand_progress > 0.001, |el| {
