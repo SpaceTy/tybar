@@ -3,6 +3,7 @@ mod bluetooth;
 mod config;
 mod topbar;
 mod ui;
+mod wifi;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -111,6 +112,66 @@ pub fn build_bluetooth_window_options(
                 )
             }
             None => point(px(right_margin), px(top_margin)),
+        };
+
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: true,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn build_wifi_window_options(config: &Config, cx: &App, left_margin: f32) -> WindowOptions {
+    let width = px(config.window_width as f32);
+    let height = px(config.window_height as f32);
+    let window_size = Size { width, height };
+    let top_margin = 0.0;
+    let app_id = Some("com.wifiwidget".to_string());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "wifi-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::LEFT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(top_margin), px(0.), px(0.), px(left_margin))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: true,
+            is_movable: false,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = match display {
+            Some(display) => {
+                let bounds = display.visible_bounds();
+                point(bounds.left() + px(left_margin), bounds.top() + px(top_margin))
+            }
+            None => point(px(left_margin), px(top_margin)),
         };
 
         WindowOptions {

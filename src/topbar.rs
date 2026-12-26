@@ -15,7 +15,9 @@ use serde::Serialize;
 
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
+use crate::ui::wifi_window::WifiWidget;
 use crate::ui::window::BluetoothWidget;
+use crate::wifi::WifiService;
 
 const BAR_HEIGHT: f32 = 28.0;
 const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
@@ -67,6 +69,8 @@ pub struct TopBar {
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     bluetooth_service: Arc<Mutex<BluetoothService>>,
+    wifi_window: Option<WindowHandle<WifiWidget>>,
+    wifi_service: Arc<Mutex<WifiService>>,
     config: Config,
 }
 
@@ -90,6 +94,8 @@ impl TopBar {
             hovered: None,
             bt_window: None,
             bluetooth_service,
+            wifi_window: None,
+            wifi_service: Arc::new(Mutex::new(WifiService::new())),
             config,
         };
 
@@ -265,6 +271,42 @@ impl TopBar {
             if let Ok(handle) = open_task.await {
                 let _ = this.update(cx, |this, _| {
                     this.bt_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_wifi_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.wifi_window.take() {
+            if handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("network", event);
+        let width = self.config.window_width as f32;
+        let left_margin = (pos.click_x - width / 2.0).max(0.0).round();
+        let options = crate::build_wifi_window_options(&self.config, cx, left_margin);
+        let wifi_service = self.wifi_service.clone();
+        let enabled = wifi_service
+            .lock()
+            .map(|service| service.is_enabled())
+            .unwrap_or(false);
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            let wifi_service = wifi_service.clone();
+            cx.new(move |cx| WifiWidget::new(window, cx, wifi_service, enabled))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.wifi_window = Some(handle);
                 });
             }
         })
@@ -455,9 +497,8 @@ impl Render for TopBar {
         }
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, event, _, _| {
-                this.record_position("network", event);
-                spawn_detached("nm-connection-editor", &[]);
+            cx.listener(|this, event, _, cx| {
+                this.toggle_wifi_widget(event, cx);
             }),
         )
         .on_mouse_down(

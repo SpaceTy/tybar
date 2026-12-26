@@ -9,6 +9,7 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes: Option<&'static [u8]> = match path {
             "icons/bluetooth.svg" => Some(include_bytes!("../assets/icons/bluetooth.svg").as_slice()),
+            "icons/wifi.svg" => Some(include_bytes!("../assets/icons/wifi.svg").as_slice()),
             "icons/refresh.svg" => Some(include_bytes!("../assets/icons/refresh.svg").as_slice()),
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg").as_slice()),
             "icons/close.svg" => Some(include_bytes!("../assets/icons/close.svg").as_slice()),
