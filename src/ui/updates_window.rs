@@ -454,8 +454,59 @@ impl UpdatesWidget {
 
         cx.background_executor()
             .spawn(async move {
+                // Authenticate sudo separately so the password is never left in
+                // stdin for pacman's [Y/n] prompts (e.g. when sudo's timestamp
+                // is already cached).
+                let auth_child = Command::new("sudo")
+                    .args(["-S", "-p", "", "-v"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn();
+
+                let mut auth_child = match auth_child {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let mut guard = shared.lock().unwrap();
+                        guard.prompt_tx = None;
+                        guard.phase = UpdatePhase::Finished {
+                            ok: false,
+                            message: format!("sudo failed ({err}); use Open CLI"),
+                        };
+                        return;
+                    }
+                };
+
+                if let Some(mut s) = auth_child.stdin.take() {
+                    let _ = writeln!(s, "{password}");
+                    let _ = s.flush();
+                }
+                drop(password);
+
+                match auth_child.wait() {
+                    Ok(status) if status.success() => {}
+                    Ok(_) => {
+                        let mut guard = shared.lock().unwrap();
+                        guard.prompt_tx = None;
+                        guard.phase = UpdatePhase::Finished {
+                            ok: false,
+                            message: "sudo authentication failed".to_string(),
+                        };
+                        return;
+                    }
+                    Err(err) => {
+                        let mut guard = shared.lock().unwrap();
+                        guard.prompt_tx = None;
+                        guard.phase = UpdatePhase::Finished {
+                            ok: false,
+                            message: format!("sudo failed ({err}); use Open CLI"),
+                        };
+                        return;
+                    }
+                }
+
                 let child = Command::new("sudo")
-                    .args(["-S", "-p", "", "pacman", "-Syu"])
+                    .args(["-n", "stdbuf", "-o0", "pacman", "-Syu"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -474,15 +525,8 @@ impl UpdatesWidget {
                     }
                 };
 
-                let mut stdin = child.stdin.take();
-                if let Some(ref mut s) = stdin {
-                    let _ = writeln!(s, "{password}");
-                    let _ = s.flush();
-                }
-                drop(password);
-
                 // Forward user Yes/No replies from the widget to pacman's stdin
-                if let Some(mut s) = stdin {
+                if let Some(mut s) = child.stdin.take() {
                     std::thread::spawn(move || {
                         while let Ok(reply) = prompt_rx.recv() {
                             if s.write_all(reply.as_bytes()).is_err() {
@@ -493,7 +537,59 @@ impl UpdatesWidget {
                     });
                 }
 
-                let mut last_progress = 0.08_f32;
+                let last_progress = Arc::new(Mutex::new(0.08_f32));
+                let stderr_first_line = Arc::new(Mutex::new(None::<String>));
+
+                // Read stderr concurrently so prompts written to stderr (such as
+                // pacman's [Y/n] confirmation) are shown immediately instead of
+                // blocking until stdout hits EOF.
+                let stderr_handle = child.stderr.take().map(|stderr| {
+                    let shared = shared.clone();
+                    let last_progress = last_progress.clone();
+                    let stderr_first_line = stderr_first_line.clone();
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stderr);
+                        let mut buf = [0u8; 512];
+                        let mut current_line = String::new();
+                        loop {
+                            let n = match reader.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            let chunk = String::from_utf8_lossy(&buf[..n]);
+                            for ch in chunk.chars() {
+                                if ch == '\n' || ch == '\r' {
+                                    let trimmed = current_line.trim();
+                                    if !trimmed.is_empty() {
+                                        let mut first = stderr_first_line.lock().unwrap();
+                                        if first.is_none() {
+                                            *first = Some(trimmed.to_string());
+                                        }
+                                    }
+                                    current_line.clear();
+                                } else {
+                                    current_line.push(ch);
+                                }
+                            }
+
+                            if is_confirm_prompt(&current_line) {
+                                let prompt = current_line.trim().to_string();
+                                let progress = *last_progress.lock().unwrap();
+                                let mut guard = shared.lock().unwrap();
+                                guard.phase = UpdatePhase::AwaitingConfirm { progress, prompt };
+                                current_line.clear();
+                            }
+                        }
+                        let trimmed = current_line.trim();
+                        if !trimmed.is_empty() {
+                            let mut first = stderr_first_line.lock().unwrap();
+                            if first.is_none() {
+                                *first = Some(trimmed.to_string());
+                            }
+                        }
+                    })
+                });
+
                 if let Some(stdout) = child.stdout.take() {
                     let mut reader = BufReader::new(stdout);
                     let mut buf = [0u8; 512];
@@ -508,12 +604,16 @@ impl UpdatesWidget {
                             if ch == '\n' || ch == '\r' {
                                 let trimmed = current_line.trim();
                                 if !trimmed.is_empty() {
-                                    if let Some(p) = parse_pacman_progress(trimmed) {
-                                        last_progress = p.max(last_progress);
-                                    }
+                                    let progress = {
+                                        let mut lp = last_progress.lock().unwrap();
+                                        if let Some(p) = parse_pacman_progress(trimmed) {
+                                            *lp = p.max(*lp);
+                                        }
+                                        *lp
+                                    };
                                     let mut guard = shared.lock().unwrap();
                                     guard.phase = UpdatePhase::Updating {
-                                        progress: last_progress,
+                                        progress,
                                         step: trimmed.to_string(),
                                     };
                                 }
@@ -525,23 +625,18 @@ impl UpdatesWidget {
 
                         if is_confirm_prompt(&current_line) {
                             let prompt = current_line.trim().to_string();
+                            let progress = *last_progress.lock().unwrap();
                             let mut guard = shared.lock().unwrap();
-                            guard.phase = UpdatePhase::AwaitingConfirm {
-                                progress: last_progress,
-                                prompt,
-                            };
+                            guard.phase = UpdatePhase::AwaitingConfirm { progress, prompt };
                             current_line.clear();
                         }
                     }
                 }
 
-                let stderr_msg = child.stderr.take().and_then(|stderr| {
-                    BufReader::new(stderr)
-                        .lines()
-                        .map_while(Result::ok)
-                        .map(|l| l.trim().to_string())
-                        .find(|l| !l.is_empty())
-                });
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                let stderr_msg = stderr_first_line.lock().unwrap().take();
 
                 let mut guard = shared.lock().unwrap();
                 guard.prompt_tx = None;
