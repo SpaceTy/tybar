@@ -11,10 +11,10 @@ use gpui::{
 
 use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
-pub const HARDWARE_WIDGET_WIDTH: f32 = 248.0;
-pub const HARDWARE_WIDGET_HEIGHT: f32 = 218.0;
-const CPU_GRAPH_EXTRA_HEIGHT: f32 = 96.0;
-const HISTORY_LEN: usize = 30;
+pub const HARDWARE_WIDGET_WIDTH: f32 = 196.0;
+pub const HARDWARE_WIDGET_HEIGHT: f32 = 176.0;
+const CPU_GRAPH_EXTRA_HEIGHT: f32 = 90.0;
+pub const HISTORY_LEN: usize = 30;
 
 #[derive(Debug, Clone, Default)]
 pub struct HardwareSnapshot {
@@ -22,6 +22,39 @@ pub struct HardwareSnapshot {
     pub mem_pct: u32,
     pub disk_pct: u32,
     pub power_watts: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HardwareHistory {
+    pub cpu: Vec<f32>,
+    pub mem: Vec<f32>,
+    pub power: Vec<f32>,
+}
+
+impl HardwareHistory {
+    pub fn push(&mut self, cpu_pct: u32, mem_pct: u32, power_watts: &str) {
+        let cpu = (cpu_pct.min(100) as f32) / 100.0;
+        let mem = (mem_pct.min(100) as f32) / 100.0;
+        let power = parse_power_ratio(power_watts);
+        push_capped(&mut self.cpu, cpu, HISTORY_LEN);
+        push_capped(&mut self.mem, mem, HISTORY_LEN);
+        push_capped(&mut self.power, power, HISTORY_LEN);
+    }
+}
+
+fn push_capped(buf: &mut Vec<f32>, val: f32, max_len: usize) {
+    buf.push(val);
+    if buf.len() > max_len {
+        buf.remove(0);
+    }
+}
+
+fn parse_power_ratio(power_watts: &str) -> f32 {
+    power_watts
+        .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+        .parse::<f32>()
+        .map(|w| (w / 45.0).clamp(0.0, 1.0))
+        .unwrap_or(0.0)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +76,7 @@ enum MetricKind {
 
 pub struct HardwareWidget {
     stats: HardwareSnapshot,
+    history: HardwareHistory,
     extra: ExtraHardwareInfo,
     core_history: Vec<Vec<f32>>,
     prev_cores: Vec<(u64, u64)>,
@@ -137,7 +171,7 @@ fn draw_ring_arc(
     color: gpui::Rgba,
     window: &mut Window,
 ) {
-    let segments = 40usize;
+    let segments = 36usize;
     if sweep <= 0.0 {
         return;
     }
@@ -160,11 +194,58 @@ fn draw_ring_arc(
     }
 }
 
+/// Draws a radial history trace inside the circle: the newest sample starts at
+/// the outer ring edge at the current value's angle, and older samples spiral
+/// inward toward the center as time progresses.
+fn draw_radial_history(
+    center: gpui::Point<gpui::Pixels>,
+    outer_radius: f32,
+    history: &[f32],
+    accent: gpui::Rgba,
+    window: &mut Window,
+) {
+    let len = history.len();
+    if len < 2 {
+        return;
+    }
+    let inner_r = outer_radius - 3.5;
+    let denom = (len - 1).max(1) as f32;
+
+    // Draw segment-by-segment so alpha fades gently toward the center.
+    for i in 1..len {
+        let age_prev = (len - 1 - (i - 1)) as f32 / denom;
+        let age_curr = (len - 1 - i) as f32 / denom;
+        let r_prev = inner_r * (1.0 - age_prev * 0.88);
+        let r_curr = inner_r * (1.0 - age_curr * 0.88);
+        let a_prev = -PI / 2.0 + 2.0 * PI * history[i - 1].clamp(0.0, 1.0);
+        let a_curr = -PI / 2.0 + 2.0 * PI * history[i].clamp(0.0, 1.0);
+
+        let p0 = point(
+            center.x + px(r_prev * a_prev.cos()),
+            center.y + px(r_prev * a_prev.sin()),
+        );
+        let p1 = point(
+            center.x + px(r_curr * a_curr.cos()),
+            center.y + px(r_curr * a_curr.sin()),
+        );
+
+        let mut builder = PathBuilder::stroke(px(1.25));
+        builder.move_to(p0);
+        builder.line_to(p1);
+        if let Ok(path) = builder.build() {
+            let mut seg_color = accent;
+            seg_color.a = (1.0 - age_curr * 0.72).clamp(0.18, 0.9);
+            window.paint_path(path, seg_color);
+        }
+    }
+}
+
 impl HardwareWidget {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
         stats: HardwareSnapshot,
+        history: HardwareHistory,
         flush_right: bool,
     ) -> Self {
         let prev_cores = read_core_times();
@@ -173,6 +254,7 @@ impl HardwareWidget {
 
         let mut this = Self {
             stats,
+            history,
             extra,
             core_history,
             prev_cores,
@@ -252,11 +334,7 @@ impl HardwareWidget {
                         } else {
                             0.0
                         };
-                        let hist = &mut this.core_history[i];
-                        hist.push(usage);
-                        if hist.len() > HISTORY_LEN {
-                            hist.remove(0);
-                        }
+                        push_capped(&mut this.core_history[i], usage, HISTORY_LEN);
                     }
                     this.prev_cores = curr_cores;
                     this.extra = extra;
@@ -272,8 +350,14 @@ impl HardwareWidget {
         this
     }
 
-    pub fn update_stats(&mut self, stats: HardwareSnapshot, cx: &mut Context<Self>) {
+    pub fn update_stats(
+        &mut self,
+        stats: HardwareSnapshot,
+        history: HardwareHistory,
+        cx: &mut Context<Self>,
+    ) {
         self.stats = stats;
+        self.history = history;
         cx.notify();
     }
 
@@ -321,12 +405,13 @@ impl HardwareWidget {
         value_text: String,
         pct: u32,
         accent: gpui::Rgba,
+        radial_history: Vec<f32>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_hovered = self.hovered_metric == Some(kind)
-            || (kind == MetricKind::Cpu && self.cpu_expanded);
+        let is_hovered =
+            self.hovered_metric == Some(kind) || (kind == MetricKind::Cpu && self.cpu_expanded);
         let ratio = (pct.min(100) as f32) / 100.0;
-        let ring_size = 58.0;
+        let ring_size = 54.0;
 
         let mut card = div()
             .id(id)
@@ -334,10 +419,10 @@ impl HardwareWidget {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(2.))
+            .gap(px(1.))
             .flex_1()
-            .py(px(6.))
-            .px(px(4.))
+            .py(px(3.))
+            .px(px(2.))
             .rounded(px(8.))
             .bg(if is_hovered {
                 rgba(0xffffff14)
@@ -370,22 +455,23 @@ impl HardwareWidget {
                                     .as_f32()
                                     .min(bounds.size.height.as_f32())
                                     / 2.0)
-                                    - 4.5;
+                                    - 3.5;
                                 draw_ring_arc(
                                     center,
                                     radius,
                                     -PI / 2.0,
                                     2.0 * PI,
-                                    5.0,
+                                    4.5,
                                     rgba(0xffffff1f),
                                     window,
                                 );
+                                draw_radial_history(center, radius, &radial_history, accent, window);
                                 draw_ring_arc(
                                     center,
                                     radius,
                                     -PI / 2.0,
                                     2.0 * PI * ratio,
-                                    5.0,
+                                    4.5,
                                     accent,
                                     window,
                                 );
@@ -411,9 +497,11 @@ impl HardwareWidget {
             );
 
         if kind == MetricKind::Cpu {
-            card = card.cursor_pointer().on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_cpu_graph(window, cx);
-            }));
+            card = card
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_cpu_graph(window, cx);
+                }));
         }
 
         card
@@ -426,8 +514,8 @@ impl HardwareWidget {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .px(px(6.))
+            .gap(px(3.))
+            .px(px(4.))
             .pt(px(2.))
             .child(
                 div()
@@ -439,7 +527,7 @@ impl HardwareWidget {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgba(0xffffffcc))
-                            .child(format!("Per-core CPU ({cores})")),
+                            .child(format!("Per-core ({cores})")),
                     )
                     .child(div().flex_1())
                     .child(
@@ -452,42 +540,45 @@ impl HardwareWidget {
             .child(
                 div()
                     .w_full()
-                    .h(px(66.))
+                    .h(px(62.))
                     .rounded(px(6.))
                     .bg(rgba(0xffffff0f))
                     .overflow_hidden()
-                    .child(canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let w = bounds.size.width.as_f32().max(1.0);
-                            let h = bounds.size.height.as_f32().max(1.0);
-                            let pad = 4.0;
-                            let plot_h = (h - pad * 2.0).max(1.0);
-                            let step_x = w / (HISTORY_LEN.saturating_sub(1).max(1) as f32);
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let w = bounds.size.width.as_f32().max(1.0);
+                                let h = bounds.size.height.as_f32().max(1.0);
+                                let pad = 4.0;
+                                let plot_h = (h - pad * 2.0).max(1.0);
+                                let step_x = w / (HISTORY_LEN.saturating_sub(1).max(1) as f32);
 
-                            for (core_idx, series) in history.iter().enumerate() {
-                                if series.len() < 2 {
-                                    continue;
-                                }
-                                let mut builder = PathBuilder::stroke(px(1.25));
-                                let offset = HISTORY_LEN.saturating_sub(series.len());
-                                for (i, &val) in series.iter().enumerate() {
-                                    let x = bounds.origin.x + px((offset + i) as f32 * step_x);
-                                    let y = bounds.origin.y
-                                        + px(pad + (1.0 - val.clamp(0.0, 1.0)) * plot_h);
-                                    let p = point(x, y);
-                                    if i == 0 {
-                                        builder.move_to(p);
-                                    } else {
-                                        builder.line_to(p);
+                                for (core_idx, series) in history.iter().enumerate() {
+                                    if series.len() < 2 {
+                                        continue;
+                                    }
+                                    let mut builder = PathBuilder::stroke(px(1.25));
+                                    let offset = HISTORY_LEN.saturating_sub(series.len());
+                                    for (i, &val) in series.iter().enumerate() {
+                                        let x = bounds.origin.x + px((offset + i) as f32 * step_x);
+                                        let y = bounds.origin.y
+                                            + px(pad + (1.0 - val.clamp(0.0, 1.0)) * plot_h);
+                                        let p = point(x, y);
+                                        if i == 0 {
+                                            builder.move_to(p);
+                                        } else {
+                                            builder.line_to(p);
+                                        }
+                                    }
+                                    if let Ok(path) = builder.build() {
+                                        window.paint_path(path, core_color(core_idx));
                                     }
                                 }
-                                if let Ok(path) = builder.build() {
-                                    window.paint_path(path, core_color(core_idx));
-                                }
-                            }
-                        },
-                    ).size_full()),
+                            },
+                        )
+                        .size_full(),
+                    ),
             )
     }
 
@@ -499,13 +590,13 @@ impl HardwareWidget {
         };
         match self.hovered_metric {
             Some(MetricKind::Cpu) => format!(
-                "{} cores · {}% (click for graph)",
+                "{} cores · {}% (click)",
                 self.extra.core_count, self.stats.cpu_pct
             ),
             Some(MetricKind::Memory) => {
                 if self.extra.mem_total_gb > 0.0 {
                     format!(
-                        "{:.1} / {:.1} GB ({}%)",
+                        "{:.1}/{:.1} GB ({}%)",
                         self.extra.mem_used_gb, self.extra.mem_total_gb, self.stats.mem_pct
                     )
                 } else {
@@ -515,15 +606,15 @@ impl HardwareWidget {
             Some(MetricKind::Disk) => {
                 if self.extra.disk_total_gb > 0.0 {
                     format!(
-                        "{:.0} / {:.0} GB ({}%)",
+                        "{:.0}/{:.0} GB ({}%)",
                         self.extra.disk_used_gb, self.extra.disk_total_gb, self.stats.disk_pct
                     )
                 } else {
                     format!("Disk · {}%", self.stats.disk_pct)
                 }
             }
-            Some(MetricKind::Power) => format!("Power draw · {power_text}"),
-            None => "Hover metric · click CPU for graph".to_string(),
+            Some(MetricKind::Power) => format!("Power · {power_text}"),
+            None => "Hover · click CPU".to_string(),
         }
     }
 
@@ -545,11 +636,7 @@ impl Render for HardwareWidget {
         } else {
             self.stats.power_watts.clone()
         };
-        let power_pct = power_text
-            .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
-            .parse::<f32>()
-            .map(|w| ((w / 45.0) * 100.0).clamp(0.0, 100.0) as u32)
-            .unwrap_or(0);
+        let power_pct = (parse_power_ratio(&power_text) * 100.0) as u32;
 
         let body = div()
             .id("hardware-widget-root")
@@ -558,8 +645,8 @@ impl Render for HardwareWidget {
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(4.))
-            .p(px(6.))
+            .gap(px(2.))
+            .p(px(4.))
             .when(self.flush_right, |el| el.rounded_bl(px(12.)))
             .when(!self.flush_right, |el| el.rounded_b(px(12.)))
             .bg(rgba(0x000000ff))
@@ -588,7 +675,7 @@ impl Render for HardwareWidget {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(self.render_ring_card(
                         "hw-cpu",
                         MetricKind::Cpu,
@@ -596,15 +683,17 @@ impl Render for HardwareWidget {
                         format!("{}%", self.stats.cpu_pct),
                         self.stats.cpu_pct,
                         rgb(0x89b4fa),
+                        self.history.cpu.clone(),
                         cx,
                     ))
                     .child(self.render_ring_card(
                         "hw-mem",
                         MetricKind::Memory,
-                        "Memory",
+                        "Mem",
                         format!("{}%", self.stats.mem_pct),
                         self.stats.mem_pct,
                         rgb(0xcba6f7),
+                        self.history.mem.clone(),
                         cx,
                     )),
             )
@@ -612,7 +701,7 @@ impl Render for HardwareWidget {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(self.render_ring_card(
                         "hw-disk",
                         MetricKind::Disk,
@@ -620,6 +709,7 @@ impl Render for HardwareWidget {
                         format!("{}%", self.stats.disk_pct),
                         self.stats.disk_pct,
                         rgb(0x94e2d5),
+                        Vec::new(),
                         cx,
                     ))
                     .child(self.render_ring_card(
@@ -629,6 +719,7 @@ impl Render for HardwareWidget {
                         power_text,
                         power_pct,
                         rgb(0xf9e2af),
+                        self.history.power.clone(),
                         cx,
                     )),
             )
@@ -639,7 +730,7 @@ impl Render for HardwareWidget {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .pt(px(2.))
+                    .pt(px(1.))
                     .text_xs()
                     .text_color(rgba(0xffffffb3))
                     .child(self.hover_detail_text()),

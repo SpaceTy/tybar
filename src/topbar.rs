@@ -18,9 +18,13 @@ use crate::bluetooth::BluetoothService;
 use crate::config::Config;
 use crate::tray::{TrayItem, TrayMenu, TrayService};
 use crate::ui::control_window::{ControlWidget, CONTROL_WIDGET_WIDTH};
-use crate::ui::hardware_window::{HardwareSnapshot, HardwareWidget, HARDWARE_WIDGET_WIDTH};
+use crate::ui::hardware_window::{
+    HardwareHistory, HardwareSnapshot, HardwareWidget, HARDWARE_WIDGET_WIDTH,
+};
+use crate::ui::wifi_window::WifiWidget;
 use crate::ui::window::BluetoothWidget;
 use crate::ui::{macos_swipe_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::wifi::WifiService;
 
 const BAR_HEIGHT: f32 = 28.0;
 const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
@@ -67,6 +71,7 @@ struct BarState {
 pub struct TopBar {
     state: BarState,
     hardware_expanded: bool,
+    hardware_history: HardwareHistory,
     bar_width: f32,
     positions: HashMap<String, ElementPosition>,
     prev_cpu: Option<(u64, u64)>,
@@ -77,6 +82,8 @@ pub struct TopBar {
     tray_menu_window: Option<WindowHandle<TrayMenuPopup>>,
     bluetooth_service: Arc<Mutex<BluetoothService>>,
     tray_service: Option<Arc<TrayService>>,
+    wifi_window: Option<WindowHandle<WifiWidget>>,
+    wifi_service: Arc<Mutex<WifiService>>,
     config: Config,
 }
 
@@ -95,6 +102,7 @@ impl TopBar {
                 ..Default::default()
             },
             hardware_expanded: false,
+            hardware_history: HardwareHistory::default(),
             bar_width,
             positions: HashMap::new(),
             prev_cpu: read_cpu_times(),
@@ -105,6 +113,8 @@ impl TopBar {
             tray_menu_window: None,
             bluetooth_service,
             tray_service,
+            wifi_window: None,
+            wifi_service: Arc::new(Mutex::new(WifiService::new())),
             config,
         };
 
@@ -146,6 +156,18 @@ impl TopBar {
                         this.state.volume_muted = muted;
                         this.state.cpu_pct = cpu_pct;
                         this.state.mem_pct = mem_pct;
+                        this.hardware_history.push(
+                            cpu_pct,
+                            mem_pct,
+                            &this.state.power_watts,
+                        );
+                        if let Some(handle) = &this.hw_window {
+                            let snapshot = this.hardware_snapshot();
+                            let history = this.hardware_history.clone();
+                            let _ = handle.update(cx, |w, _, cx| {
+                                w.update_stats(snapshot, history, cx);
+                            });
+                        }
                         this.prev_cpu = prev_cpu;
                         if let Some(tray) = &this.tray_service {
                             this.state.tray_items = tray.items();
@@ -324,14 +346,51 @@ impl TopBar {
         let right_margin = raw_right_margin.max(0.0).round();
         let options = crate::build_hardware_window_options(cx, Some(right_margin), flush_right);
         let snapshot = self.hardware_snapshot();
+        let history = self.hardware_history.clone();
 
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| HardwareWidget::new(window, cx, snapshot, flush_right))
+            cx.new(move |cx| HardwareWidget::new(window, cx, snapshot, history, flush_right))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
                 let _ = this.update(cx, |this, _| {
                     this.hw_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_wifi_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.wifi_window.take() {
+            if handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("network", event);
+        let width = self.config.window_width as f32;
+        let left_margin = (pos.click_x - width / 2.0).max(0.0).round();
+        let options = crate::build_wifi_window_options(&self.config, cx, left_margin);
+        let wifi_service = self.wifi_service.clone();
+        let enabled = wifi_service
+            .lock()
+            .map(|service| service.is_enabled())
+            .unwrap_or(false);
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            let wifi_service = wifi_service.clone();
+            cx.new(move |cx| WifiWidget::new(window, cx, wifi_service, enabled))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.wifi_window = Some(handle);
                 });
             }
         })
@@ -655,9 +714,8 @@ impl Render for TopBar {
         }
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, event, _, _| {
-                this.record_position("network", event);
-                spawn_detached("nm-connection-editor", &[]);
+            cx.listener(|this, event, _, cx| {
+                this.toggle_wifi_widget(event, cx);
             }),
         )
         .on_mouse_down(
