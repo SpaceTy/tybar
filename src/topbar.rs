@@ -1075,7 +1075,10 @@ impl TopBar {
             el = el.child(label_str);
         }
 
-        if matches!(id, "network" | "bluetooth" | "hardware" | "clock" | "exit") {
+        if matches!(
+            id,
+            "network" | "bluetooth" | "hardware" | "clock" | "updates" | "audio" | "exit"
+        ) {
             let pill_bounds = self.pill_bounds.clone();
             el = el.relative().child(
                 div().absolute().inset_0().child(
@@ -1578,6 +1581,7 @@ impl Render for TopBar {
         hardware = hardware.child(
             div()
                 .id("hardware-button")
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1639,7 +1643,21 @@ impl Render for TopBar {
                         .size(px(15.))
                         .flex_none()
                         .text_color(rgb(0xcba6f7)),
-                ),
+                )
+                .child({
+                    let pill_bounds = self.pill_bounds.clone();
+                    div().absolute().inset_0().child(
+                        gpui::canvas(
+                            move |bounds, _, _| {
+                                if let Ok(mut map) = pill_bounds.lock() {
+                                    map.insert("hardware", bounds);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    )
+                }),
         );
 
         // Right: clock
