@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, linear_color_stop, linear_gradient, px, rgb, rgba, svg, AnimationExt, App, ClickEvent,
+    div, px, rgb, rgba, svg, AnimationExt, App, ClickEvent,
     Context,
-    FontWeight, MouseButton, MouseDownEvent, MouseUpEvent, Render, Subscription, Window,
+    MouseButton, MouseDownEvent, MouseUpEvent, Render, Subscription, Window,
 };
 use bluer::Address;
 
@@ -13,7 +13,6 @@ use crate::bluetooth::{BluetoothDevice, BluetoothService};
 use crate::ui::device_row::{render_device_row, render_switch};
 use crate::ui::{close_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
-const HEADER_HEIGHT: f32 = 50.0;
 pub const BLUETOOTH_PADDING: f32 = 8.0;
 pub const BLUETOOTH_HEADER_ROW_HEIGHT: f32 = 36.0;
 pub const BLUETOOTH_GAP: f32 = 4.0;
@@ -512,7 +511,7 @@ impl BluetoothWidget {
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
 
-        let Some((start_y, started_at)) = self.swipe_start.take() else {
+        let Some((start_y, _started_at)) = self.swipe_start.take() else {
             return;
         };
         let ignored = self.swipe_ignore;

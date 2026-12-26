@@ -162,6 +162,7 @@ pub fn read_world_clock(tz: &str) -> WorldClockReading {
     }
 }
 
+#[allow(dead_code)]
 pub fn notify_timer_finished(message: &str) {
     let msg = if message.trim().is_empty() {
         "Your quick timer is up."

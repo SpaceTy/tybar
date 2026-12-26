@@ -10,9 +10,9 @@ pub mod wifi_window;
 pub mod window;
 
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use gpui::{div, relative, Animation, AnimationExt, Div, IntoElement, ParentElement, Styled};
+use gpui::{div, relative, Animation, AnimationExt, IntoElement};
 
 pub const WIDGET_OPEN_DURATION: Duration = Duration::from_millis(380);
 pub const WIDGET_CLOSE_DURATION: Duration = Duration::from_millis(320);
@@ -104,6 +104,7 @@ fn next_open_duration_slot() -> &'static Mutex<Option<Duration>> {
 }
 
 /// Set a one-shot open animation duration for the next popup widget opened.
+#[allow(dead_code)]
 pub fn set_next_open_duration(duration: Duration) {
     if let Ok(mut slot) = next_open_duration_slot().lock() {
         *slot = Some(duration);
@@ -119,6 +120,7 @@ fn take_next_open_duration() -> Duration {
 }
 
 /// Map a downward swipe speed (px/s) to a clamped open animation duration.
+#[allow(dead_code)]
 pub fn swipe_open_duration(velocity_px_per_sec: f32) -> Duration {
     // Reference widget travel distance ~300px; clamp duration to feel snappy yet smooth.
     let raw_secs = if velocity_px_per_sec > 50.0 {

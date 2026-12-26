@@ -11,7 +11,6 @@ use crate::ui::device_row::render_switch;
 use crate::ui::{close_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 use crate::wifi::{WifiNetwork, WifiService};
 
-const HEADER_HEIGHT: f32 = 50.0;
 pub const WIFI_PADDING: f32 = 8.0;
 pub const WIFI_HEADER_ROW_HEIGHT: f32 = 36.0;
 pub const WIFI_GAP: f32 = 4.0;
@@ -300,7 +299,7 @@ impl WifiWidget {
         self.refreshing = true;
         cx.notify();
 
-        let service = self.wifi_service.clone();
+        let _service = self.wifi_service.clone();
         cx.spawn(async move |this, cx| {
             let (networks, actual_enabled) = cx
                 .background_executor()
@@ -342,7 +341,7 @@ impl WifiWidget {
         }
         cx.notify();
 
-        let service = self.wifi_service.clone();
+        let _service = self.wifi_service.clone();
         let gen = self.refresh_gen;
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -363,7 +362,6 @@ impl WifiWidget {
                 cx.background_executor()
                     .timer(Duration::from_millis(delay_ms))
                     .await;
-                let service_for_fetch = service.clone();
                 let networks = cx
                     .background_executor()
                     .spawn(async move { WifiService::new().get_networks() })
@@ -405,7 +403,7 @@ impl WifiWidget {
         }
         cx.notify();
 
-        let service = self.wifi_service.clone();
+        let _service = self.wifi_service.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -528,7 +526,7 @@ impl WifiWidget {
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
 
-        let Some((start_y, started_at)) = self.swipe_start.take() else {
+        let Some((start_y, _started_at)) = self.swipe_start.take() else {
             return;
         };
         let ignored = self.swipe_ignore;

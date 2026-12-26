@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
-    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, svg, Animation,
+    point, prelude::*, px, rgb, rgba, svg, Animation,
     AnimationExt, App, AppContext, Bounds, Context, FontWeight, MouseButton, MouseDownEvent,
     ScrollEvent, SharedString, Size, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowKind, WindowOptions,
@@ -36,7 +36,6 @@ use crate::ui::{
 use crate::wifi::WifiService;
 
 const BAR_HEIGHT: f32 = 28.0;
-const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
 
 /// Single source of truth for popup widgets that participate in topbar
 /// swipe-down opening and pill-bounds tracking. When adding a new popup widget,
@@ -53,19 +52,6 @@ const SWIPEABLE_WIDGETS: &[&str] = &[
     "battery",
     "exit",
 ];
-
-fn log_input(msg: &str) {
-    use std::io::Write;
-    let line = format!("[topbar] {msg}");
-    eprintln!("{line}");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/tybar-input.log")
-    {
-        let _ = writeln!(f, "{line}");
-    }
-}
 
 #[derive(Debug, Clone, Serialize)]
 struct ElementPosition {
@@ -867,7 +853,6 @@ impl TopBar {
         let wifi_service = self.wifi_service.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let service_for_fetch = wifi_service.clone();
             let (enabled, networks) = cx
                 .background_executor()
                 .spawn(async move {
