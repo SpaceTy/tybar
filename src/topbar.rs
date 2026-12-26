@@ -23,7 +23,9 @@ use crate::ui::hardware_window::{
 };
 use crate::ui::wifi_window::WifiWidget;
 use crate::ui::window::BluetoothWidget;
-use crate::ui::{macos_swipe_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::{
+    close_ease, macos_swipe_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION,
+};
 use crate::wifi::WifiService;
 
 const BAR_HEIGHT: f32 = 28.0;
@@ -71,6 +73,8 @@ struct BarState {
 pub struct TopBar {
     state: BarState,
     hardware_expanded: bool,
+    hardware_closing: bool,
+    hardware_anim_gen: u64,
     hardware_history: HardwareHistory,
     bar_width: f32,
     positions: HashMap<String, ElementPosition>,
@@ -102,6 +106,8 @@ impl TopBar {
                 ..Default::default()
             },
             hardware_expanded: false,
+            hardware_closing: false,
+            hardware_anim_gen: 0,
             hardware_history: HardwareHistory::default(),
             bar_width,
             positions: HashMap::new(),
@@ -117,6 +123,85 @@ impl TopBar {
             wifi_service: Arc::new(Mutex::new(WifiService::new())),
             config,
         };
+
+        // Instant niri keyboard layout updates via event-stream
+        {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut child = match niri_cmd()
+                    .args(["msg", "--json", "event-stream"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    return;
+                };
+                let mut names: Vec<String> = Vec::new();
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    if let Some(kl) = val
+                        .get("KeyboardLayoutsChanged")
+                        .and_then(|v| v.get("keyboard_layouts"))
+                    {
+                        names = kl
+                            .get("names")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let idx = kl
+                            .get("current_idx")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        if let Some(name) = names.get(idx) {
+                            if tx.unbounded_send(layout_name_to_flag(name)).is_err() {
+                                break;
+                            }
+                        }
+                    } else if let Some(idx) = val
+                        .get("KeyboardLayoutSwitched")
+                        .and_then(|v| v.get("idx"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        if let Some(name) = names.get(idx as usize) {
+                            if tx.unbounded_send(layout_name_to_flag(name)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = child.kill();
+            });
+
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while let Some(flag) = rx.next().await {
+                    let ok = this
+                        .update(cx, |this, cx| {
+                            if this.state.language != flag {
+                                this.state.language = flag;
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         // Fast poll (1s, immediate first run): clock, niri workspaces/layout, volume, cpu/mem
         let initial_prev_cpu = this.prev_cpu;
@@ -377,22 +462,41 @@ impl TopBar {
         let width = self.config.window_width as f32 + 72.0;
         let left_margin = (pos.click_x - width / 2.0).max(0.0).round();
         let wifi_service = self.wifi_service.clone();
-        let (enabled, network_count) = wifi_service
-            .lock()
-            .map(|service| (service.is_enabled(), service.get_networks().len()))
-            .unwrap_or((false, 0));
-        let options =
-            crate::build_wifi_window_options(&self.config, cx, left_margin, network_count);
 
-        let open_task = cx.open_window(options, move |window, cx| {
-            let wifi_service = wifi_service.clone();
-            cx.new(move |cx| WifiWidget::new(window, cx, wifi_service, enabled))
-        });
         cx.spawn(async move |this, cx| {
-            if let Ok(handle) = open_task.await {
-                let _ = this.update(cx, |this, _| {
-                    this.wifi_window = Some(handle);
-                });
+            let service_for_fetch = wifi_service.clone();
+            let (enabled, networks) = cx
+                .background_executor()
+                .spawn(async move {
+                    service_for_fetch
+                        .lock()
+                        .map(|service| (service.is_enabled(), service.get_networks()))
+                        .unwrap_or((false, Vec::new()))
+                })
+                .await;
+
+            let open_task = this.update(cx, |this, cx| {
+                if this.wifi_window.is_some() {
+                    return None;
+                }
+                let options = crate::build_wifi_window_options(
+                    &this.config,
+                    cx,
+                    left_margin,
+                    networks.len(),
+                );
+                let wifi_service = wifi_service.clone();
+                Some(cx.open_window(options, move |window, cx| {
+                    cx.new(move |cx| WifiWidget::new(window, cx, wifi_service, enabled, networks))
+                }))
+            });
+
+            if let Ok(Some(open_task)) = open_task {
+                if let Ok(handle) = open_task.await {
+                    let _ = this.update(cx, |this, _| {
+                        this.wifi_window = Some(handle);
+                    });
+                }
             }
         })
         .detach();
@@ -541,15 +645,11 @@ impl TopBar {
     ) -> gpui::Stateful<gpui::Div> {
         let is_hovered = self.hovered.as_deref() == Some(id);
         let bg = if is_hovered {
-            rgba(0xccccccff)
+            rgba(0xffffff1a)
         } else {
             rgba(0x00000000)
         };
-        let fg = if is_hovered {
-            rgb(0x000000)
-        } else {
-            rgb(0xffffff)
-        };
+        let fg = rgb(0xffffff);
 
         let mut el = div()
             .id(id)
@@ -574,8 +674,14 @@ impl TopBar {
                 cx.notify();
             }));
 
-        if let Some((glyph, icon_color)) = icon {
-            el = el.child(div().text_color(rgb(icon_color)).child(glyph));
+        if let Some((icon_path, icon_color)) = icon {
+            el = el.child(
+                svg()
+                    .path(icon_path)
+                    .size(px(15.))
+                    .flex_none()
+                    .text_color(rgb(icon_color)),
+            );
         }
 
         let label_str: SharedString = label.into();
@@ -597,7 +703,7 @@ impl Render for TopBar {
 
         // Left: app menu icon
         let appmenu = self
-            .module_pill("appmenu", Some(("", 0xf38ba8)), "", 22.0, cx)
+            .module_pill("appmenu", Some(("icons/arch.svg", 0xf38ba8)), "", 15.0, cx)
             .mr(px(0.))
             .on_mouse_down(
                 MouseButton::Left,
@@ -639,18 +745,16 @@ impl Render for TopBar {
             let idx = ws.idx;
             let ws_key = format!("ws-{idx}");
             let is_hovered = self.hovered.as_deref() == Some(ws_key.as_str());
-            let bg_color = if ws.is_focused || is_hovered {
-                rgba(0xccccccff)
+            let bg_color = if ws.is_focused {
+                rgba(0xffffff2e)
             } else if ws.is_urgent {
                 rgba(0xf38ba8cc)
+            } else if is_hovered {
+                rgba(0xffffff1a)
             } else {
                 rgba(0x00000000)
             };
-            let fg_color = if ws.is_focused || is_hovered {
-                rgb(0x000000)
-            } else {
-                rgb(0xffffff)
-            };
+            let fg_color = rgb(0xffffff);
             let ws_key_hover = ws_key.clone();
             ws_row = ws_row.child(
                 div()
@@ -690,7 +794,6 @@ impl Render for TopBar {
         // Left: language
         let lang = self
             .module_pill("language", None, s.language.clone(), 14.0, cx)
-            .px(px(2.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, _| {
@@ -707,11 +810,10 @@ impl Render for TopBar {
 
         // Left: network
         let network = if s.network_connected {
-            self.module_pill("network", Some(("", 0xcdd6f4)), s.network.clone(), 14.0, cx)
+            self.module_pill("network", Some(("icons/wifi.svg", 0xcdd6f4)), s.network.clone(), 14.0, cx)
                 .gap(px(8.))
-                .px(px(2.))
         } else {
-            self.module_pill("network", None, "Disconnected ⚠", 14.0, cx)
+            self.module_pill("network", Some(("icons/wifi.svg", 0xf38ba8)), "Disconnected", 14.0, cx)
         }
         .on_mouse_down(
             MouseButton::Left,
@@ -774,7 +876,7 @@ impl Render for TopBar {
                     .rounded(px(11.))
                     .cursor_pointer()
                     .bg(if is_hovered {
-                        rgba(0xcccccc55)
+                        rgba(0xffffff1a)
                     } else {
                         rgba(0x00000000)
                     })
@@ -854,7 +956,7 @@ impl Render for TopBar {
         let updates = self
             .module_pill(
                 "updates",
-                Some(("", 0x89b4fa)),
+                Some(("icons/download.svg", 0x89b4fa)),
                 s.updates.to_string(),
                 14.0,
                 cx,
@@ -876,11 +978,9 @@ impl Render for TopBar {
 
         // Right: pulseaudio (blue/red icon, white text)
         let (vol_icon, vol_color) = if s.volume_muted {
-            ("", 0xf38ba8)
-        } else if s.volume_pct < 35 {
-            ("", 0x89b4fa)
+            ("icons/audio-volume-muted.svg", 0xf38ba8)
         } else {
-            ("", 0x89b4fa)
+            ("icons/audio-volume-high.svg", 0x89b4fa)
         };
         let audio = self
             .module_pill(
@@ -902,7 +1002,7 @@ impl Render for TopBar {
         let bluetooth = self
             .module_pill(
                 "bluetooth",
-                Some(("", 0x89b4fa)),
+                Some(("icons/bluetooth.svg", 0x89b4fa)),
                 s.bt_status.clone(),
                 14.0,
                 cx,
@@ -915,20 +1015,16 @@ impl Render for TopBar {
             );
 
         // Right: battery (colored icon, white text)
-        let (bat_icon, bat_color) = if s.battery_charging {
-            ("", 0xa6e3a1)
-        } else if s.battery_plugged {
-            ("", 0xa6e3a1)
+        let (bat_icon, bat_color) = if s.battery_charging || s.battery_plugged {
+            ("icons/battery-charging.svg", 0xa6e3a1)
         } else if s.battery_pct <= 20 {
-            ("", 0xf38ba8)
+            ("icons/battery.svg", 0xf38ba8)
         } else if s.battery_pct <= 40 {
-            ("", 0xfab387)
+            ("icons/battery.svg", 0xfab387)
         } else if s.battery_pct <= 60 {
-            ("", 0xf9e2af)
-        } else if s.battery_pct <= 80 {
-            ("", 0xa6e3a1)
+            ("icons/battery.svg", 0xf9e2af)
         } else {
-            ("", 0xa6e3a1)
+            ("icons/battery.svg", 0xa6e3a1)
         };
         let battery = self
             .module_pill(
@@ -981,6 +1077,12 @@ impl Render for TopBar {
             });
 
         if self.hardware_expanded {
+            let closing = self.hardware_closing;
+            let anim = if closing {
+                Animation::new(Duration::from_millis(260)).with_easing(close_ease)
+            } else {
+                Animation::new(Duration::from_millis(260)).with_easing(macos_swipe_ease)
+            };
             let drawer = div()
                 .id("hardware-drawer")
                 .flex()
@@ -993,9 +1095,12 @@ impl Render for TopBar {
                 .child(hw_chip("D", format!("{}%", s.disk_pct), rgb(0x94e2d5)))
                 .child(hw_chip("P", s.power_watts.clone(), rgb(0xf9e2af)))
                 .with_animation(
-                    "hardware-drawer-open",
-                    Animation::new(Duration::from_millis(260)).with_easing(macos_swipe_ease),
-                    |el, delta| el.w(px(delta * 215.0)).opacity(delta),
+                    ("hardware-drawer-anim", if closing { 1usize } else { 0usize }),
+                    anim,
+                    move |el, delta| {
+                        let ratio = if closing { 1.0 - delta } else { delta };
+                        el.w(px(ratio * 215.0)).opacity(ratio)
+                    },
                 );
             hardware = hardware.child(drawer);
         }
@@ -1011,7 +1116,7 @@ impl Render for TopBar {
                 .rounded(px(15.))
                 .cursor_pointer()
                 .bg(if hw_hovered {
-                    rgba(0xccccccff)
+                    rgba(0xffffff1a)
                 } else {
                     rgba(0x00000000)
                 })
@@ -1033,15 +1138,37 @@ impl Render for TopBar {
                     MouseButton::Right,
                     cx.listener(|this, event, _, cx| {
                         this.record_position("hardware", event);
-                        this.hardware_expanded = !this.hardware_expanded;
-                        cx.notify();
+                        this.hardware_anim_gen = this.hardware_anim_gen.wrapping_add(1);
+                        let gen = this.hardware_anim_gen;
+                        if this.hardware_expanded && !this.hardware_closing {
+                            this.hardware_closing = true;
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(260))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.hardware_anim_gen == gen && this.hardware_closing {
+                                        this.hardware_expanded = false;
+                                        this.hardware_closing = false;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        } else {
+                            this.hardware_expanded = true;
+                            this.hardware_closing = false;
+                            cx.notify();
+                        }
                     }),
                 )
                 .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(rgb(0xcba6f7))
-                        .child(""),
+                    svg()
+                        .path("icons/cpu.svg")
+                        .size(px(15.))
+                        .flex_none()
+                        .text_color(rgb(0xcba6f7)),
                 ),
         );
 
@@ -1348,6 +1475,19 @@ fn read_niri_workspaces() -> Vec<WorkspaceInfo> {
     workspaces
 }
 
+fn layout_name_to_flag(name: &str) -> String {
+    let lower = name.to_lowercase();
+    if lower.contains("ukrain") {
+        "🇺🇦".to_string()
+    } else if lower.contains("german") {
+        "🇩🇪".to_string()
+    } else if lower.contains("english") || lower.contains("us") || lower.contains("uk") {
+        "🇬🇧".to_string()
+    } else {
+        name.chars().take(2).collect::<String>().to_uppercase()
+    }
+}
+
 fn read_niri_language() -> String {
     let output = niri_cmd()
         .args(["msg", "-j", "keyboard-layouts"])
@@ -1366,16 +1506,7 @@ fn read_niri_language() -> String {
         .and_then(|arr| arr.get(idx))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let lower = name.to_lowercase();
-    if lower.contains("english") || lower.contains("uk") || lower.contains("us") {
-        "🇬🇧".to_string()
-    } else if lower.contains("ukrain") {
-        "🇺🇦".to_string()
-    } else if lower.contains("german") {
-        "🇩🇪".to_string()
-    } else {
-        name.chars().take(2).collect::<String>().to_uppercase()
-    }
+    layout_name_to_flag(name)
 }
 
 fn read_network() -> (String, bool) {

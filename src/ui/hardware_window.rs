@@ -9,11 +9,15 @@ use gpui::{
     MouseUpEvent, PathBuilder, Render, Subscription, Window,
 };
 
-use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::{
+    anim_debug_enabled, close_ease, macos_swipe_ease, wrap_widget_animation_with_corners,
+    WIDGET_CLOSE_DURATION,
+};
 
 pub const HARDWARE_WIDGET_WIDTH: f32 = 166.0;
 pub const HARDWARE_WIDGET_HEIGHT: f32 = 168.0;
 const CPU_GRAPH_EXTRA_HEIGHT: f32 = 90.0;
+const CPU_GRAPH_ANIM_DURATION: Duration = Duration::from_millis(260);
 pub const HISTORY_LEN: usize = 30;
 
 #[derive(Debug, Clone, Default)]
@@ -82,6 +86,8 @@ pub struct HardwareWidget {
     prev_cores: Vec<(u64, u64)>,
     hovered_metric: Option<MetricKind>,
     cpu_expanded: bool,
+    cpu_expand_progress: f32,
+    cpu_anim_gen: u64,
     mouse_down: bool,
     swipe_start: Option<(f32, Instant)>,
     was_active: bool,
@@ -260,6 +266,8 @@ impl HardwareWidget {
             prev_cores,
             hovered_metric: None,
             cpu_expanded: false,
+            cpu_expand_progress: 0.0,
+            cpu_anim_gen: 0,
             mouse_down: false,
             swipe_start: None,
             was_active: window.is_window_active(),
@@ -380,21 +388,75 @@ impl HardwareWidget {
     }
 
     fn current_height(&self) -> f32 {
-        if self.cpu_expanded {
-            HARDWARE_WIDGET_HEIGHT + CPU_GRAPH_EXTRA_HEIGHT
-        } else {
-            HARDWARE_WIDGET_HEIGHT
-        }
+        (HARDWARE_WIDGET_HEIGHT + CPU_GRAPH_EXTRA_HEIGHT * self.cpu_expand_progress).round()
     }
 
-    fn toggle_cpu_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_cpu_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cpu_expanded = !self.cpu_expanded;
+        self.cpu_anim_gen = self.cpu_anim_gen.wrapping_add(1);
+        let gen = self.cpu_anim_gen;
+        let expanding = self.cpu_expanded;
+        let start = self.cpu_expand_progress;
+        let target = if expanding { 1.0 } else { 0.0 };
+        let start_time = Instant::now();
         let fillet_extra = if self.flush_right { 36.0 } else { 72.0 };
-        window.resize(size(
-            px(HARDWARE_WIDGET_WIDTH + fillet_extra),
-            px(self.current_height()),
-        ));
-        cx.notify();
+
+        // Resize the window once up front when expanding so the compositor
+        // doesn't hitch or drop frames on repeated per-frame resizes.
+        if expanding {
+            window.resize(size(
+                px(HARDWARE_WIDGET_WIDTH + fillet_extra),
+                px(HARDWARE_WIDGET_HEIGHT + CPU_GRAPH_EXTRA_HEIGHT),
+            ));
+        }
+
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
+            let raw_t = (start_time.elapsed().as_secs_f32()
+                / CPU_GRAPH_ANIM_DURATION.as_secs_f32())
+            .clamp(0.0, 1.0);
+            let eased = if expanding {
+                macos_swipe_ease(raw_t)
+            } else {
+                close_ease(raw_t)
+            };
+            let progress = start + (target - start) * eased;
+            let done = raw_t >= 1.0;
+
+            let keep_going = match this.update_in(cx, |this, window, cx| {
+                if this.cpu_anim_gen != gen {
+                    return false;
+                }
+                this.cpu_expand_progress = if done { target } else { progress };
+                if anim_debug_enabled() {
+                    println!(
+                        "[HW-ANIM] expanding={} raw_t={:.3} progress={:.3} height={:.1} done={}",
+                        expanding,
+                        raw_t,
+                        this.cpu_expand_progress,
+                        this.current_height(),
+                        done
+                    );
+                }
+                if done && !expanding {
+                    window.resize(size(
+                        px(HARDWARE_WIDGET_WIDTH + fillet_extra),
+                        px(HARDWARE_WIDGET_HEIGHT),
+                    ));
+                }
+                cx.notify();
+                !done
+            }) {
+                Ok(cont) => cont,
+                Err(_) => false,
+            };
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
     }
 
     fn render_ring_card(
@@ -604,11 +666,12 @@ impl Render for HardwareWidget {
 
         let body = div()
             .id("hardware-widget-root")
-            .flex_1()
-            .h_full()
+            .w_full()
+            .h(px(self.current_height()))
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .justify_center()
+            .justify_start()
             .gap(px(2.))
             .py(px(10.))
             .px(px(4.))
@@ -696,7 +759,15 @@ impl Render for HardwareWidget {
                         cx,
                     )),
             )
-            .when(self.cpu_expanded, |el| el.child(self.render_cpu_graph()));
+            .when(self.cpu_expand_progress > 0.001, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px((CPU_GRAPH_EXTRA_HEIGHT * self.cpu_expand_progress).round()))
+                        .overflow_hidden()
+                        .child(self.render_cpu_graph()),
+                )
+            });
 
         wrap_widget_animation_with_corners(
             "hardware-widget",

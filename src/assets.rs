@@ -49,6 +49,14 @@ impl AssetSource for Assets {
                 Some(include_bytes!("../assets/icons/microphone-sensitivity-muted.svg").as_slice())
             }
             "icons/power.svg" => Some(include_bytes!("../assets/icons/power.svg").as_slice()),
+            "icons/arch.svg" => Some(include_bytes!("../assets/icons/arch.svg").as_slice()),
+            "icons/apps.svg" => Some(include_bytes!("../assets/icons/apps.svg").as_slice()),
+            "icons/download.svg" => Some(include_bytes!("../assets/icons/download.svg").as_slice()),
+            "icons/cpu.svg" => Some(include_bytes!("../assets/icons/cpu.svg").as_slice()),
+            "icons/battery.svg" => Some(include_bytes!("../assets/icons/battery.svg").as_slice()),
+            "icons/battery-charging.svg" => {
+                Some(include_bytes!("../assets/icons/battery-charging.svg").as_slice())
+            }
             "icons/corner-left.svg" => {
                 Some(include_bytes!("../assets/icons/corner-left.svg").as_slice())
             }

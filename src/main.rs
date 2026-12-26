@@ -394,7 +394,8 @@ fn main() {
     println!("[SPEED] tybar main() started");
 
     let test_anim = std::env::args().any(|a| a == "--test-anim");
-    if test_anim {
+    let test_hw_anim = std::env::args().any(|a| a == "--test-hw-anim");
+    if test_anim || test_hw_anim {
         unsafe {
             std::env::set_var("TYBAR_TEST_ANIM", "1");
         }
@@ -457,6 +458,62 @@ fn main() {
         });
 
         let _ = right_margin_override;
+
+        if test_hw_anim {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let handle = cx
+                    .update(|cx| {
+                        let options = build_hardware_window_options(cx, Some(96.0), false);
+                        let stats = ui::hardware_window::HardwareSnapshot {
+                            cpu_pct: 42,
+                            mem_pct: 58,
+                            disk_pct: 37,
+                            power_watts: "14W".to_string(),
+                        };
+                        let history = ui::hardware_window::HardwareHistory::default();
+                        cx.open_window(options, move |window, cx| {
+                            cx.new(move |cx| {
+                                ui::hardware_window::HardwareWidget::new(
+                                    window, cx, stats, history, false,
+                                )
+                            })
+                        })
+                    })
+                    .await;
+                if let Ok(handle) = handle {
+                    // Wait for widget open animation to finish
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                    println!("[HW-ANIM] === START EXPAND ===");
+                    let _ = handle.update(cx, |widget, window, cx| {
+                        widget.toggle_cpu_graph(window, cx);
+                    });
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(600))
+                        .await;
+                    println!("[HW-ANIM] === START COLLAPSE ===");
+                    let _ = handle.update(cx, |widget, window, cx| {
+                        widget.toggle_cpu_graph(window, cx);
+                    });
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(600))
+                        .await;
+                    println!("[HW-ANIM] === START WINDOW CLOSE ===");
+                    let _ = handle.update(cx, |widget, window, cx| {
+                        widget.start_close(window, cx);
+                    });
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
 
         if test_anim {
             let bt_for_test = bluetooth_service.clone();

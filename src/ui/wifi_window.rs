@@ -121,11 +121,12 @@ impl WifiWidget {
         cx: &mut Context<Self>,
         wifi_service: Arc<Mutex<WifiService>>,
         enabled: bool,
+        networks: Vec<WifiNetwork>,
     ) -> Self {
         let mut this = Self {
             wifi_service,
             enabled,
-            networks: Vec::new(),
+            networks,
             refreshing: false,
             mouse_down: false,
             swipe_start: None,
@@ -178,15 +179,6 @@ impl WifiWidget {
             .detach();
         });
         this._subscriptions.push(activation_subscription);
-
-        // Defer network loading until after the first frame is presented.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(10))
-                .await;
-            let _ = this.update(cx, |this, cx| this.refresh_networks(cx));
-        })
-        .detach();
 
         this
     }
