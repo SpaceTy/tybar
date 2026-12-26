@@ -309,11 +309,10 @@ impl BluetoothWidget {
     }
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = if self.powered { "On" } else { "Off" };
-        let status_color = if self.powered {
-            rgb(0x2ecc71)
+        let icon_color = if self.powered {
+            rgb(0xffffff)
         } else {
-            rgb(0xe74c3c)
+            rgb(0x666666)
         };
         let test_mode = !self.bluetooth_enabled;
 
@@ -328,24 +327,11 @@ impl BluetoothWidget {
                     .path("icons/bluetooth.svg")
                     .size(px(18.))
                     .flex_none()
-                    .text_color(rgb(0xffffff)),
+                    .text_color(icon_color),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Bluetooth"),
-                    )
-                    .child(div().text_color(status_color).child(status))
-                    .when(test_mode, |element| {
-                        element.child(div().text_color(rgb(0xf39c12)).child("(UI Test)"))
-                    }),
-            )
+            .when(test_mode, |element| {
+                element.child(div().text_xs().text_color(rgb(0xf39c12)).child("(Test)"))
+            })
             .child(div().flex_1())
             .child(icon_button(
                 "refresh-button",
