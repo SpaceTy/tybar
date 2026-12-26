@@ -2,6 +2,7 @@
 name = "bluetooth-widget"
 version = "0.1.0"
 edition = "2021"
+default-run = "bluetooth-widget"
 
 [dependencies]
 gpui = "0.3.0"

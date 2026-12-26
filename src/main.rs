@@ -20,32 +20,50 @@ use crate::ui::window::BluetoothWidget;
 
 const MIN_EDGE_MARGIN: f32 = 24.0;
 const RIGHT_MARGIN_RATIO: f32 = 0.10;
-const TOP_MARGIN_RATIO: f32 = 0.02;
 
-fn compute_margins(cx: &App) -> (f32, f32) {
+fn parse_right_margin_arg() -> Option<f32> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--right-margin=") {
+            return value.parse::<f32>().ok().map(|v| v.max(0.0));
+        }
+        if arg == "--right-margin" {
+            return args
+                .next()
+                .and_then(|value| value.parse::<f32>().ok())
+                .map(|v| v.max(0.0));
+        }
+    }
+    None
+}
+
+fn compute_margins(cx: &App, right_margin_override: Option<f32>) -> (f32, f32) {
+    let top_margin = 0.0;
+    if let Some(right_margin) = right_margin_override {
+        return (top_margin, right_margin);
+    }
+
     let display = cx
         .primary_display()
         .or_else(|| cx.displays().into_iter().next());
 
-    display
+    let right_margin = display
         .map(|display| {
             let bounds = display.bounds();
-            let top_margin = (bounds.size.height.as_f32() * TOP_MARGIN_RATIO)
+            (bounds.size.width.as_f32() * RIGHT_MARGIN_RATIO)
                 .round()
-                .max(MIN_EDGE_MARGIN);
-            let right_margin = (bounds.size.width.as_f32() * RIGHT_MARGIN_RATIO)
-                .round()
-                .max(MIN_EDGE_MARGIN);
-            (top_margin, right_margin)
+                .max(MIN_EDGE_MARGIN)
         })
-        .unwrap_or((MIN_EDGE_MARGIN, 96.0))
+        .unwrap_or(96.0);
+
+    (top_margin, right_margin)
 }
 
-fn build_window_options(config: &Config, cx: &App) -> WindowOptions {
+fn build_window_options(config: &Config, cx: &App, right_margin_override: Option<f32>) -> WindowOptions {
     let width = px(config.window_width as f32);
     let height = px(config.window_height as f32);
     let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx);
+    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
     let app_id = Some("com.bluewidget".to_string());
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -112,6 +130,8 @@ fn main() {
     let total_start = Instant::now();
     println!("[SPEED] main() started");
 
+    let right_margin_override = parse_right_margin_arg();
+
     let config_start = Instant::now();
     let config = Config::load();
     println!(
@@ -147,7 +167,7 @@ fn main() {
         })
         .detach();
 
-        let options = build_window_options(&config, cx);
+        let options = build_window_options(&config, cx, right_margin_override);
         let bt_enabled = config.enable_bluetooth_functionality;
         let open_start = Instant::now();
         let open_task = cx.open_window(options, move |window, cx| {

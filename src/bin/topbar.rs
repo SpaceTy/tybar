@@ -1,0 +1,964 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use gpui::{
+    div, layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
+    point, prelude::*, px, rgb, rgba, App, AppContext, Bounds, Context, FontWeight, MouseButton,
+    MouseDownEvent, ScrollEvent, SharedString, Size, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions,
+};
+use gpui_platform::application;
+use serde::Serialize;
+
+const BAR_HEIGHT: f32 = 30.0;
+const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
+
+#[derive(Debug, Clone, Serialize)]
+struct ElementPosition {
+    name: String,
+    click_x: f32,
+    click_y: f32,
+    bar_width: f32,
+    bar_height: f32,
+    right_distance: f32,
+}
+
+#[derive(Debug, Clone)]
+struct WorkspaceInfo {
+    idx: u64,
+    is_focused: bool,
+    is_urgent: bool,
+    has_windows: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BarState {
+    workspaces: Vec<WorkspaceInfo>,
+    language: String,
+    network: String,
+    network_connected: bool,
+    updates: u32,
+    volume_pct: u32,
+    volume_muted: bool,
+    bt_status: String,
+    battery_pct: u32,
+    battery_charging: bool,
+    battery_plugged: bool,
+    cpu_pct: u32,
+    mem_pct: u32,
+    disk_pct: u32,
+    power_watts: String,
+    clock: String,
+}
+
+struct TopBar {
+    state: BarState,
+    hardware_expanded: bool,
+    bar_width: f32,
+    positions: HashMap<String, ElementPosition>,
+    prev_cpu: Option<(u64, u64)>,
+    hovered: Option<String>,
+}
+
+impl TopBar {
+    fn new(bar_width: f32, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            state: BarState::default(),
+            hardware_expanded: false,
+            bar_width,
+            positions: HashMap::new(),
+            prev_cpu: read_cpu_times(),
+            hovered: None,
+        };
+        this.refresh_fast();
+        this.refresh_slow();
+
+        // Fast poll (1s): clock, niri workspaces/layout, volume, cpu/mem
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(1))
+                .await;
+            let ok = this
+                .update(cx, |this, cx| {
+                    this.refresh_fast();
+                    cx.notify();
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+        })
+        .detach();
+
+        // Medium poll (5s): network, battery, power, bluetooth
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(5))
+                .await;
+            let ok = this
+                .update(cx, |this, cx| {
+                    this.refresh_slow();
+                    cx.notify();
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+        })
+        .detach();
+
+        // Updates poll (60s)
+        cx.spawn(async move |this, cx| loop {
+            let count = cx
+                .background_executor()
+                .spawn(async move { read_updates_count() })
+                .await;
+            let ok = this
+                .update(cx, |this, cx| {
+                    this.state.updates = count;
+                    cx.notify();
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+        })
+        .detach();
+
+        this
+    }
+
+    fn refresh_fast(&mut self) {
+        self.state.clock = read_clock();
+        self.state.workspaces = read_niri_workspaces();
+        self.state.language = read_niri_language();
+        let (vol, muted) = read_volume();
+        self.state.volume_pct = vol;
+        self.state.volume_muted = muted;
+        self.state.cpu_pct = read_cpu_usage(&mut self.prev_cpu);
+        self.state.mem_pct = read_mem_usage();
+    }
+
+    fn refresh_slow(&mut self) {
+        let (net, connected) = read_network();
+        self.state.network = net;
+        self.state.network_connected = connected;
+        self.state.bt_status = read_bluetooth_status();
+        let (pct, charging, plugged) = read_battery();
+        self.state.battery_pct = pct;
+        self.state.battery_charging = charging;
+        self.state.battery_plugged = plugged;
+        self.state.disk_pct = read_disk_usage();
+        self.state.power_watts = read_power_watts();
+    }
+
+    fn record_position(&mut self, name: &str, event: &MouseDownEvent) -> ElementPosition {
+        let click_x = event.position.x.as_f32();
+        let click_y = event.position.y.as_f32();
+        let pos = ElementPosition {
+            name: name.to_string(),
+            click_x,
+            click_y,
+            bar_width: self.bar_width,
+            bar_height: BAR_HEIGHT,
+            right_distance: (self.bar_width - click_x).max(0.0),
+        };
+        self.positions.insert(name.to_string(), pos.clone());
+        write_positions_file(&self.positions);
+        pos
+    }
+
+    fn spawn_centered_widget(&mut self, name: &str, cmd: &str, widget_width: f32, event: &MouseDownEvent) {
+        let pos = self.record_position(name, event);
+        let right_margin = (pos.right_distance - widget_width / 2.0).max(0.0).round() as i32;
+        spawn_detached(cmd, &["--right-margin", &right_margin.to_string()]);
+    }
+
+    fn module_pill(
+        &self,
+        id: &'static str,
+        icon: Option<(&'static str, u32)>,
+        label: impl Into<SharedString>,
+        text_size: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let is_hovered = self.hovered.as_deref() == Some(id);
+        let bg = if is_hovered {
+            rgba(0xccccccff)
+        } else {
+            rgba(0x00000000)
+        };
+        let fg = if is_hovered {
+            rgb(0x000000)
+        } else {
+            rgb(0xffffff)
+        };
+
+        let mut el = div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(15.))
+            .cursor_pointer()
+            .bg(bg)
+            .text_size(px(text_size))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered = Some(id.to_string());
+                } else if this.hovered.as_deref() == Some(id) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }));
+
+        if let Some((glyph, icon_color)) = icon {
+            el = el.child(div().text_color(rgb(icon_color)).child(glyph));
+        }
+
+        let label_str: SharedString = label.into();
+        if !label_str.is_empty() {
+            el = el.child(label_str);
+        }
+
+        el
+    }
+}
+
+impl Render for TopBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !window.is_window_hovered() && self.hovered.is_some() {
+            self.hovered = None;
+        }
+
+        let s = &self.state;
+
+        // Left: app menu icon
+        let appmenu = self
+            .module_pill("appmenu", Some(("", 0xf38ba8)), "", 22.0, cx)
+            .mr(px(4.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("appmenu", event);
+                    spawn_shell("~/.config/niri/scripts/walker.sh");
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("appmenu", event);
+                    spawn_detached("niri", &["msg", "action", "show-hotkey-overlay"]);
+                }),
+            );
+
+        // Left: workspaces (keep 1-5 visible, plus any occupied/active/urgent)
+        let mut ws_row = div()
+            .id("workspaces")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .px(px(4.))
+            .on_scroll(cx.listener(|_, event: &ScrollEvent, _, _| {
+                let delta_y = event.delta.pixel_delta(px(16.)).y.as_f32();
+                if delta_y > 0.0 {
+                    spawn_detached("niri", &["msg", "action", "focus-workspace-up"]);
+                } else if delta_y < 0.0 {
+                    spawn_detached("niri", &["msg", "action", "focus-workspace-down"]);
+                }
+            }));
+
+        for ws in &s.workspaces {
+            let show = ws.idx <= 5 || ws.is_focused || ws.is_urgent || ws.has_windows;
+            if !show {
+                continue;
+            }
+            let idx = ws.idx;
+            let ws_key = format!("ws-{idx}");
+            let is_hovered = self.hovered.as_deref() == Some(ws_key.as_str());
+            let bg_color = if ws.is_focused || is_hovered {
+                rgba(0xccccccff)
+            } else if ws.is_urgent {
+                rgba(0xf38ba8cc)
+            } else {
+                rgba(0x00000000)
+            };
+            let fg_color = if ws.is_focused || is_hovered {
+                rgb(0x000000)
+            } else {
+                rgb(0xffffff)
+            };
+            let ws_key_hover = ws_key.clone();
+            ws_row = ws_row.child(
+                div()
+                    .id(("ws", idx as usize))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded(px(15.))
+                    .cursor_pointer()
+                    .bg(bg_color)
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg_color)
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered = Some(ws_key_hover.clone());
+                        } else if this.hovered.as_deref() == Some(ws_key_hover.as_str()) {
+                            this.hovered = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, _| {
+                            let mut cmd = niri_cmd();
+                            let _ = cmd
+                                .args(["msg", "action", "focus-workspace", &idx.to_string()])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn();
+                        }),
+                    )
+                    .child(idx.to_string()),
+            );
+        }
+
+        // Left: language
+        let lang = self
+            .module_pill("language", None, s.language.clone(), 14.0, cx)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("language", event);
+                    let mut cmd = niri_cmd();
+                    let _ = cmd
+                        .args(["msg", "action", "switch-layout", "next"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }),
+            );
+
+        // Left: network
+        let network = if s.network_connected {
+            self.module_pill("network", Some(("", 0xcdd6f4)), s.network.clone(), 14.0, cx)
+        } else {
+            self.module_pill("network", None, "Disconnected ⚠", 14.0, cx)
+        }
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event, _, _| {
+                this.record_position("network", event);
+                spawn_detached("nm-connection-editor", &[]);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event, _, _| {
+                this.record_position("network", event);
+                spawn_detached("nm-applet", &[]);
+            }),
+        );
+
+        // Right: updates (blue icon, white text — matches Waybar)
+        let updates = self
+            .module_pill(
+                "updates",
+                Some(("", 0x89b4fa)),
+                s.updates.to_string(),
+                14.0,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("updates", event);
+                    spawn_detached("kitty", &["-e", "sudo", "pacman", "-Syu"]);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("updates", event);
+                    spawn_detached("pamac-manager", &[]);
+                }),
+            );
+
+        // Right: pulseaudio (blue/red icon, white text)
+        let (vol_icon, vol_color) = if s.volume_muted {
+            ("", 0xf38ba8)
+        } else if s.volume_pct < 35 {
+            ("", 0x89b4fa)
+        } else {
+            ("", 0x89b4fa)
+        };
+        let audio = self
+            .module_pill(
+                "audio",
+                Some((vol_icon, vol_color)),
+                format!("{}%", s.volume_pct),
+                14.0,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("audio", event);
+                    spawn_detached("pavucontrol", &[]);
+                }),
+            );
+
+        // Right: bluetooth (blue icon, white text; spawns bluetooth-widget centered under the clicked icon)
+        let bluetooth = self
+            .module_pill(
+                "bluetooth",
+                Some(("", 0x89b4fa)),
+                s.bt_status.clone(),
+                14.0,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| {
+                    this.spawn_centered_widget(
+                        "bluetooth",
+                        "bluetooth-widget",
+                        BLUETOOTH_WIDGET_WIDTH,
+                        event,
+                    );
+                }),
+            );
+
+        // Right: battery (colored icon, white text)
+        let (bat_icon, bat_color) = if s.battery_charging {
+            ("", 0xa6e3a1)
+        } else if s.battery_plugged {
+            ("", 0xa6e3a1)
+        } else if s.battery_pct <= 15 {
+            ("", 0xf38ba8)
+        } else if s.battery_pct <= 30 {
+            ("", 0xfab387)
+        } else if s.battery_pct <= 60 {
+            ("", 0xf9e2af)
+        } else if s.battery_pct <= 85 {
+            ("", 0xa6e3a1)
+        } else {
+            ("", 0xa6e3a1)
+        };
+        let battery = self.module_pill(
+            "battery",
+            Some((bat_icon, bat_color)),
+            format!("{}%", s.battery_pct),
+            14.0,
+            cx,
+        );
+
+        // Right: group/hardware drawer
+        let hw_hovered = self.hovered.as_deref() == Some("hardware");
+        let mut hardware = div()
+            .id("hardware")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(1.))
+            .rounded(px(15.))
+            .cursor_pointer()
+            .bg(if hw_hovered {
+                rgba(0xccccccff)
+            } else {
+                rgba(0x00000000)
+            })
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered = Some("hardware".to_string());
+                } else if this.hovered.as_deref() == Some("hardware") {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, cx| {
+                    this.record_position("hardware", event);
+                    this.hardware_expanded = !this.hardware_expanded;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(rgb(0xcba6f7))
+                    .child(""),
+            );
+
+        if self.hardware_expanded {
+            hardware = hardware.child(
+                div()
+                    .id("hardware-drawer")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .border_b_2()
+                    .border_color(rgb(0x89b4fa))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_, _, _, _| {
+                            spawn_detached("alacritty", &["-e", "htop"]);
+                        }),
+                    )
+                    .child(format!(
+                        "D {}% / C {}% / M {}% / P {}",
+                        s.disk_pct, s.cpu_pct, s.mem_pct, s.power_watts
+                    )),
+            );
+        }
+
+        // Right: clock
+        let clock = self
+            .module_pill("clock", None, s.clock.clone(), 15.0, cx)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("clock", event);
+                    spawn_detached("tytimers", &[]);
+                }),
+            );
+
+        // Right: exit
+        let exit = self
+            .module_pill("exit", Some(("", 0xf38ba8)), "", 16.0, cx)
+            .mr(px(12.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("exit", event);
+                    spawn_detached("control-widget", &[]);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, _, _| {
+                    this.record_position("exit", event);
+                    spawn_shell("wlogout -l ~/.config/niri/wlogout-layout");
+                }),
+            );
+
+        // Root bar container
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(BAR_HEIGHT))
+            .px(px(6.))
+            .bg(rgba(0x00000066))
+            .font_family("Fira Sans")
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(appmenu)
+                    .child(ws_row)
+                    .child(lang)
+                    .child(network),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(updates)
+                    .child(audio)
+                    .child(bluetooth)
+                    .child(battery)
+                    .child(hardware)
+                    .child(clock)
+                    .child(exit),
+            )
+    }
+}
+
+fn positions_file_path() -> PathBuf {
+    let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(base).join("topbar-positions.json")
+}
+
+fn write_positions_file(positions: &HashMap<String, ElementPosition>) {
+    if let Ok(json) = serde_json::to_string_pretty(positions) {
+        let _ = fs::write(positions_file_path(), json);
+    }
+}
+
+fn spawn_detached(cmd: &str, args: &[&str]) {
+    let _ = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn spawn_shell(script: &str) {
+    spawn_detached("sh", &["-c", script]);
+}
+
+fn read_clock() -> String {
+    Command::new("date")
+        .arg("+%H:%M %a %d")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "--:--".to_string())
+}
+
+fn niri_cmd() -> Command {
+    let mut cmd = Command::new("niri");
+    if std::env::var_os("NIRI_SOCKET").is_none() {
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        if let Ok(entries) = fs::read_dir(&runtime_dir) {
+            if let Some(sock) = entries
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("niri.") && n.ends_with(".sock"))
+                        .unwrap_or(false)
+                })
+            {
+                cmd.env("NIRI_SOCKET", sock);
+            }
+        }
+    }
+    cmd
+}
+
+fn read_niri_workspaces() -> Vec<WorkspaceInfo> {
+    let output = niri_cmd()
+        .args(["msg", "-j", "workspaces"])
+        .output()
+        .ok();
+    let Some(output) = output else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut workspaces: Vec<WorkspaceInfo> = arr
+        .iter()
+        .filter_map(|w| {
+            Some(WorkspaceInfo {
+                idx: w.get("idx")?.as_u64()?,
+                is_focused: w.get("is_focused").and_then(|v| v.as_bool()).unwrap_or(false),
+                is_urgent: w.get("is_urgent").and_then(|v| v.as_bool()).unwrap_or(false),
+                has_windows: w.get("active_window_id").map(|v| !v.is_null()).unwrap_or(false),
+            })
+        })
+        .collect();
+    workspaces.sort_by_key(|w| w.idx);
+    workspaces
+}
+
+fn read_niri_language() -> String {
+    let output = niri_cmd()
+        .args(["msg", "-j", "keyboard-layouts"])
+        .output()
+        .ok();
+    let Some(output) = output else {
+        return "??".to_string();
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return "??".to_string();
+    };
+    let idx = val.get("current_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let name = val
+        .get("names")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.get(idx))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let lower = name.to_lowercase();
+    if lower.contains("english") || lower.contains("uk") || lower.contains("us") {
+        "🇬🇧".to_string()
+    } else if lower.contains("ukrain") {
+        "🇺🇦".to_string()
+    } else if lower.contains("german") {
+        "🇩🇪".to_string()
+    } else {
+        name.chars().take(2).collect::<String>().to_uppercase()
+    }
+}
+
+fn read_network() -> (String, bool) {
+    let output = Command::new("nmcli")
+        .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev"])
+        .output()
+        .ok();
+    let Some(output) = output else {
+        return ("No nmcli".to_string(), false);
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 3 && parts[1] == "connected" {
+            if parts[0] == "wifi" {
+                let signal = Command::new("nmcli")
+                    .args(["-t", "-f", "IN-USE,SIGNAL", "dev", "wifi"])
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .find_map(|l| l.strip_prefix("*:"))
+                            .map(|s| s.trim().to_string())
+                    });
+                let label = match signal {
+                    Some(sig) if !sig.is_empty() => format!("{} ({}%)", parts[2], sig),
+                    _ => parts[2].to_string(),
+                };
+                return (label, true);
+            } else if parts[0] == "ethernet" {
+                return (parts[2].to_string(), true);
+            }
+        }
+    }
+    ("Disconnected".to_string(), false)
+}
+
+fn read_volume() -> (u32, bool) {
+    let output = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok();
+    let Some(output) = output else {
+        return (0, false);
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let muted = text.contains("MUTED");
+    let pct = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|v| (v * 100.0).round() as u32)
+        .unwrap_or(0);
+    (pct, muted)
+}
+
+fn read_bluetooth_status() -> String {
+    let output = Command::new("bluetoothctl").arg("show").output().ok();
+    let Some(output) = output else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.contains("Powered: yes") {
+        "on".to_string()
+    } else {
+        "off".to_string()
+    }
+}
+
+fn read_battery() -> (u32, bool, bool) {
+    for bat in ["BAT1", "BAT0"] {
+        let base = format!("/sys/class/power_supply/{bat}");
+        if let Ok(cap) = fs::read_to_string(format!("{base}/capacity")) {
+            let pct = cap.trim().parse::<u32>().unwrap_or(0);
+            let status = fs::read_to_string(format!("{base}/status"))
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
+            let charging = status == "charging";
+            let plugged = status == "full" || status == "not charging";
+            return (pct, charging, plugged);
+        }
+    }
+    (0, false, false)
+}
+
+fn read_power_watts() -> String {
+    for bat in ["BAT1", "BAT0"] {
+        let path = format!("/sys/class/power_supply/{bat}/power_now");
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(uw) = raw.trim().parse::<f64>() {
+                return format!("{:.1} W", uw / 1_000_000.0);
+            }
+        }
+    }
+    "N/A".to_string()
+}
+
+fn read_cpu_times() -> Option<(u64, u64)> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let line = stat.lines().next()?;
+    let nums: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let idle = nums[3];
+    let total: u64 = nums.iter().sum();
+    Some((idle, total))
+}
+
+fn read_cpu_usage(prev: &mut Option<(u64, u64)>) -> u32 {
+    let Some(curr) = read_cpu_times() else {
+        return 0;
+    };
+    let pct = if let Some(p) = *prev {
+        let total_diff = curr.1.saturating_sub(p.1);
+        let idle_diff = curr.0.saturating_sub(p.0);
+        if total_diff > 0 {
+            (((total_diff - idle_diff) as f64 / total_diff as f64) * 100.0).round() as u32
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    *prev = Some(curr);
+    pct
+}
+
+fn read_mem_usage() -> u32 {
+    let Ok(meminfo) = fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    if total == 0 {
+        0
+    } else {
+        (((total - avail) as f64 / total as f64) * 100.0).round() as u32
+    }
+}
+
+fn read_disk_usage() -> u32 {
+    Command::new("df")
+        .args(["--output=pcent", "/"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .nth(1)
+                .and_then(|l| l.trim().trim_end_matches('%').parse::<u32>().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn read_updates_count() -> u32 {
+    Command::new("sh")
+        .args(["-c", "checkupdates 2>/dev/null | wc -l"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
+    let bar_width = cx
+        .primary_display()
+        .or_else(|| cx.displays().into_iter().next())
+        .map(|d| d.bounds().size.width.as_f32())
+        .unwrap_or(1920.0);
+
+    let size = Size {
+        width: px(bar_width),
+        height: px(BAR_HEIGHT),
+    };
+
+    let options = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size,
+            })),
+            app_id: Some("com.bluewidget.topbar".to_string()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "gpui-topbar".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+                exclusive_zone: Some(px(BAR_HEIGHT)),
+                margin: Some((px(0.), px(0.), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::None,
+                ..Default::default()
+            }),
+            focus: false,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            ..Default::default()
+        }
+    } else {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size,
+            })),
+            app_id: Some("com.bluewidget.topbar".to_string()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            focus: false,
+            show: true,
+            is_resizable: false,
+            ..Default::default()
+        }
+    };
+
+    (options, bar_width)
+}
+
+fn main() {
+    application().run(move |cx| {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let (options, bar_width) = build_bar_options(cx);
+        cx.open_window(options, move |_, cx| cx.new(|cx| TopBar::new(bar_width, cx)))
+            .detach();
+    });
+}
