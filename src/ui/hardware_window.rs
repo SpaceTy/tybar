@@ -11,8 +11,8 @@ use gpui::{
 
 use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
-pub const HARDWARE_WIDGET_WIDTH: f32 = 196.0;
-pub const HARDWARE_WIDGET_HEIGHT: f32 = 176.0;
+pub const HARDWARE_WIDGET_WIDTH: f32 = 166.0;
+pub const HARDWARE_WIDGET_HEIGHT: f32 = 168.0;
 const CPU_GRAPH_EXTRA_HEIGHT: f32 = 90.0;
 pub const HISTORY_LEN: usize = 30;
 
@@ -401,7 +401,7 @@ impl HardwareWidget {
         &self,
         id: &'static str,
         kind: MetricKind,
-        label: &'static str,
+        label: String,
         value_text: String,
         pct: u32,
         accent: gpui::Rgba,
@@ -422,7 +422,7 @@ impl HardwareWidget {
             .gap(px(1.))
             .flex_1()
             .py(px(3.))
-            .px(px(2.))
+            .px(px(1.))
             .rounded(px(8.))
             .bg(if is_hovered {
                 rgba(0xffffff14)
@@ -582,42 +582,6 @@ impl HardwareWidget {
             )
     }
 
-    fn hover_detail_text(&self) -> String {
-        let power_text = if self.stats.power_watts.is_empty() {
-            "—".to_string()
-        } else {
-            self.stats.power_watts.clone()
-        };
-        match self.hovered_metric {
-            Some(MetricKind::Cpu) => format!(
-                "{} cores · {}% (click)",
-                self.extra.core_count, self.stats.cpu_pct
-            ),
-            Some(MetricKind::Memory) => {
-                if self.extra.mem_total_gb > 0.0 {
-                    format!(
-                        "{:.1}/{:.1} GB ({}%)",
-                        self.extra.mem_used_gb, self.extra.mem_total_gb, self.stats.mem_pct
-                    )
-                } else {
-                    format!("Memory · {}%", self.stats.mem_pct)
-                }
-            }
-            Some(MetricKind::Disk) => {
-                if self.extra.disk_total_gb > 0.0 {
-                    format!(
-                        "{:.0}/{:.0} GB ({}%)",
-                        self.extra.disk_used_gb, self.extra.disk_total_gb, self.stats.disk_pct
-                    )
-                } else {
-                    format!("Disk · {}%", self.stats.disk_pct)
-                }
-            }
-            Some(MetricKind::Power) => format!("Power · {power_text}"),
-            None => "Hover · click CPU".to_string(),
-        }
-    }
-
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
         let Some((start_y, started_at)) = self.swipe_start.take() else {
@@ -646,7 +610,8 @@ impl Render for HardwareWidget {
             .flex_col()
             .justify_center()
             .gap(px(2.))
-            .p(px(4.))
+            .py(px(10.))
+            .px(px(4.))
             .when(self.flush_right, |el| el.rounded_bl(px(12.)))
             .when(!self.flush_right, |el| el.rounded_b(px(12.)))
             .bg(rgba(0x000000ff))
@@ -679,7 +644,11 @@ impl Render for HardwareWidget {
                     .child(self.render_ring_card(
                         "hw-cpu",
                         MetricKind::Cpu,
-                        "CPU",
+                        if self.extra.core_count > 0 {
+                            format!("{}c CPU", self.extra.core_count)
+                        } else {
+                            "CPU".to_string()
+                        },
                         format!("{}%", self.stats.cpu_pct),
                         self.stats.cpu_pct,
                         rgb(0x89b4fa),
@@ -689,7 +658,11 @@ impl Render for HardwareWidget {
                     .child(self.render_ring_card(
                         "hw-mem",
                         MetricKind::Memory,
-                        "Mem",
+                        if self.extra.mem_total_gb > 0.0 {
+                            format!("{:.1}/{:.1}G Mem", self.extra.mem_used_gb, self.extra.mem_total_gb)
+                        } else {
+                            "Mem".to_string()
+                        },
                         format!("{}%", self.stats.mem_pct),
                         self.stats.mem_pct,
                         rgb(0xcba6f7),
@@ -705,7 +678,7 @@ impl Render for HardwareWidget {
                     .child(self.render_ring_card(
                         "hw-disk",
                         MetricKind::Disk,
-                        "Disk",
+                        "Disk".to_string(),
                         format!("{}%", self.stats.disk_pct),
                         self.stats.disk_pct,
                         rgb(0x94e2d5),
@@ -715,7 +688,7 @@ impl Render for HardwareWidget {
                     .child(self.render_ring_card(
                         "hw-power",
                         MetricKind::Power,
-                        "Power",
+                        "Power".to_string(),
                         power_text,
                         power_pct,
                         rgb(0xf9e2af),
@@ -723,18 +696,7 @@ impl Render for HardwareWidget {
                         cx,
                     )),
             )
-            .when(self.cpu_expanded, |el| el.child(self.render_cpu_graph()))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .pt(px(1.))
-                    .text_xs()
-                    .text_color(rgba(0xffffffb3))
-                    .child(self.hover_detail_text()),
-            );
+            .when(self.cpu_expanded, |el| el.child(self.render_cpu_graph()));
 
         wrap_widget_animation_with_corners(
             "hardware-widget",
