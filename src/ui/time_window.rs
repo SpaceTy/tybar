@@ -10,7 +10,11 @@ use gpui::{
     Render, Subscription, Window,
 };
 
-use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::{close_ease, macos_swipe_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+
+const PICKER_OPEN_DURATION: Duration = Duration::from_millis(260);
+const PICKER_CLOSE_DURATION: Duration = Duration::from_millis(220);
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 pub const TIME_WIDGET_WIDTH: f32 = 256.0;
 pub const TIME_PADDING: f32 = 12.0;
@@ -293,7 +297,12 @@ pub struct TimeWidget {
     world_tz: Arc<Mutex<String>>,
     world_reading: WorldClockReading,
     picker_open: bool,
+    picker_progress: f32,
+    picker_anim_gen: u64,
     search_query: String,
+    search_focused: bool,
+    cursor_visible: bool,
+    cursor_blink_gen: u64,
     hovered_id: Option<&'static str>,
     hovered_region: Option<&'static str>,
     dial_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
@@ -331,7 +340,12 @@ impl TimeWidget {
             world_tz,
             world_reading,
             picker_open: false,
+            picker_progress: 0.0,
+            picker_anim_gen: 0,
             search_query: String::new(),
+            search_focused: false,
+            cursor_visible: false,
+            cursor_blink_gen: 0,
             hovered_id: None,
             hovered_region: None,
             dial_bounds: Arc::new(Mutex::new(None)),
@@ -445,7 +459,12 @@ impl TimeWidget {
 
     fn current_height(&self) -> f32 {
         let rows = filtered_regions(&self.search_query).len();
-        time_widget_height(self.picker_open, rows)
+        let base = time_widget_height(false, 0);
+        if self.picker_progress <= 0.0 {
+            return base;
+        }
+        let expanded = time_widget_height(true, rows);
+        (base + (expanded - base) * self.picker_progress).round()
     }
 
     fn resize_to_content(&self, window: &mut Window) {
@@ -456,13 +475,114 @@ impl TimeWidget {
         ));
     }
 
+    fn animate_picker_to(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if open { 1.0 } else { 0.0 };
+        let start = self.picker_progress;
+        self.picker_anim_gen = self.picker_anim_gen.wrapping_add(1);
+        let gen = self.picker_anim_gen;
+        if (target - start).abs() < 0.001 {
+            self.picker_progress = target;
+            self.resize_to_content(window);
+            cx.notify();
+            return;
+        }
+        let duration = if open {
+            PICKER_OPEN_DURATION
+        } else {
+            PICKER_CLOSE_DURATION
+        };
+        let started = Instant::now();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = match this.update_in(cx, |this, window, cx| {
+                    if this.picker_anim_gen != gen {
+                        return true;
+                    }
+                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+                    let eased = if open {
+                        macos_swipe_ease(t)
+                    } else {
+                        close_ease(t)
+                    };
+                    this.picker_progress = start + (target - start) * eased;
+                    this.resize_to_content(window);
+                    cx.notify();
+                    if t >= 1.0 {
+                        this.picker_progress = target;
+                        this.resize_to_content(window);
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    Ok(done) => done,
+                    Err(_) => true,
+                };
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_cursor_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cursor_blink_gen = self.cursor_blink_gen.wrapping_add(1);
+        let gen = self.cursor_blink_gen;
+        self.cursor_visible = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(CURSOR_BLINK_INTERVAL)
+                    .await;
+                let keep_going = match this.update(cx, |this, cx| {
+                    if this.cursor_blink_gen != gen || !this.search_focused || !this.picker_open {
+                        return false;
+                    }
+                    this.cursor_visible = !this.cursor_visible;
+                    cx.notify();
+                    true
+                }) {
+                    Ok(v) => v,
+                    Err(_) => false,
+                };
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_focused = true;
+        self.focus_handle.focus(window, cx);
+        self.start_cursor_blink(window, cx);
+        cx.notify();
+    }
+
+    fn unfocus_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_focused || self.cursor_visible {
+            self.search_focused = false;
+            self.cursor_visible = false;
+            self.cursor_blink_gen = self.cursor_blink_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
     fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = !self.picker_open;
         if self.picker_open {
             self.search_query.clear();
-            self.focus_handle.focus(window, cx);
+            self.focus_search(window, cx);
+        } else {
+            self.unfocus_search(cx);
         }
-        self.resize_to_content(window);
+        self.animate_picker_to(self.picker_open, window, cx);
         cx.notify();
     }
 
@@ -473,7 +593,8 @@ impl TimeWidget {
         self.world_reading = read_world_clock(tz);
         self.picker_open = false;
         self.search_query.clear();
-        self.resize_to_content(window);
+        self.unfocus_search(cx);
+        self.animate_picker_to(false, window, cx);
 
         let mut cfg = crate::config::Config::load();
         cfg.world_clock_tz = tz.to_string();
@@ -493,11 +614,13 @@ impl TimeWidget {
             "escape" => {
                 self.picker_open = false;
                 self.search_query.clear();
-                self.resize_to_content(window);
+                self.unfocus_search(cx);
+                self.animate_picker_to(false, window, cx);
                 cx.notify();
             }
             "backspace" => {
                 self.search_query.pop();
+                self.focus_search(window, cx);
                 self.resize_to_content(window);
                 cx.notify();
             }
@@ -508,11 +631,13 @@ impl TimeWidget {
             }
             key if key.len() == 1 && !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
                 self.search_query.push_str(key);
+                self.focus_search(window, cx);
                 self.resize_to_content(window);
                 cx.notify();
             }
             "space" => {
                 self.search_query.push(' ');
+                self.focus_search(window, cx);
                 self.resize_to_content(window);
                 cx.notify();
             }
@@ -574,12 +699,19 @@ impl TimeWidget {
 
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
+        let was_dial_dragging = self.dial_dragging;
         self.dial_dragging = false;
-        let Some((start_y, started_at)) = self.swipe_start.take() else {
+        let Some((start_y, _started_at)) = self.swipe_start.take() else {
             return;
         };
-        if start_y - y > 120.0 && started_at.elapsed().as_secs_f64() < 0.5 {
+        if was_dial_dragging {
+            crate::ui::set_swipe_drag_y(None);
+            return;
+        }
+        if crate::ui::finish_swipe_close(start_y, y) {
             self.start_close(window, cx);
+        } else {
+            cx.notify();
         }
     }
 }
@@ -754,6 +886,7 @@ impl Render for TimeWidget {
         let timer_section = div()
             .w_full()
             .h(px(TIME_TIMER_SECTION_HEIGHT))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
@@ -909,30 +1042,74 @@ impl Render for TimeWidget {
             .take(TIME_PICKER_MAX_ROWS)
             .collect();
 
+        let cursor_visible = self.cursor_visible;
+        let make_cursor_bar = || {
+            div()
+                .w(px(1.5))
+                .h(px(13.))
+                .rounded(px(1.))
+                .bg(if cursor_visible {
+                    rgb(0x89b4fa)
+                } else {
+                    rgba(0x00000000)
+                })
+        };
+
+        let picker_rows_height = matches.len().max(1) as f32 * TIME_PICKER_ROW_HEIGHT;
+        let picker_full_height = TIME_PICKER_SEARCH_HEIGHT + TIME_GAP + picker_rows_height;
         let picker_section = div()
             .w_full()
+            .h(px((picker_full_height * self.picker_progress).max(0.0)))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .opacity(self.picker_progress)
             .flex()
             .flex_col()
             .gap(px(TIME_GAP))
             .child(
                 div()
+                    .id("world-search-field")
                     .w_full()
                     .h(px(TIME_PICKER_SEARCH_HEIGHT))
+                    .flex_shrink_0()
                     .px(px(8.))
                     .rounded(px(6.))
+                    .cursor_text()
                     .bg(rgba(0xffffff14))
+                    .border_1()
+                    .border_color(if self.search_focused {
+                        rgba(0x89b4fa88)
+                    } else {
+                        rgba(0xffffff14)
+                    })
                     .flex()
+                    .flex_row()
                     .items_center()
                     .text_xs()
-                    .text_color(if self.search_query.is_empty() {
-                        rgba(0xffffff66)
-                    } else {
-                        rgb(0xffffff)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                            this.mouse_down = true;
+                            this.swipe_start = None;
+                            this.focus_search(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .when(self.search_query.is_empty(), |el| {
+                        el.when(self.search_focused, |el| el.child(make_cursor_bar()))
+                            .child(
+                                div()
+                                    .text_color(rgba(0xffffff66))
+                                    .child("Type city or region…"),
+                            )
                     })
-                    .child(if self.search_query.is_empty() {
-                        "Type city or region…".to_string()
-                    } else {
-                        self.search_query.clone()
+                    .when(!self.search_query.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(0xffffff))
+                                .child(self.search_query.clone()),
+                        )
+                        .when(self.search_focused, |el| el.child(make_cursor_bar()))
                     }),
             )
             .child(
@@ -1029,14 +1206,26 @@ impl Render for TimeWidget {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
                     this.mouse_down = true;
                     this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
+                    this.unfocus_search(cx);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if this.dial_dragging {
                     this.update_dial_drag(event.position, cx);
+                    return;
+                }
+                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let Some((start_y, _)) = this.swipe_start else {
+                    return;
+                };
+                let h = window.viewport_size().height.as_f32();
+                if crate::ui::update_swipe_close_drag(start_y, event.position.y.as_f32(), h) {
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
@@ -1047,10 +1236,8 @@ impl Render for TimeWidget {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
-                    this.mouse_down = false;
-                    this.dial_dragging = false;
-                    this.swipe_start = None;
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
                 }),
             )
             .child(timer_section)
@@ -1058,11 +1245,12 @@ impl Render for TimeWidget {
                 div()
                     .w_full()
                     .h(px(TIME_DIVIDER_HEIGHT))
+                    .flex_shrink_0()
                     .bg(rgba(0xffffff1f)),
             )
-            .child(world_header)
-            .child(world_display)
-            .when(self.picker_open, |el| el.child(picker_section));
+            .child(world_header.flex_shrink_0())
+            .child(world_display.flex_shrink_0())
+            .when(self.picker_open || self.picker_progress > 0.001, |el| el.child(picker_section));
 
         wrap_widget_animation_with_corners(
             "time-widget",

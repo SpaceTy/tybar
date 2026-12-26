@@ -431,7 +431,7 @@ impl ControlWidget {
         self.mouse_down = false;
         self.dragging_slider = None;
 
-        let Some((start_y, started_at)) = self.swipe_start.take() else {
+        let Some((start_y, _started_at)) = self.swipe_start.take() else {
             return;
         };
         let ignored = self.swipe_ignore;
@@ -441,10 +441,10 @@ impl ControlWidget {
             return;
         }
 
-        let swipe_distance = start_y - y;
-        let swipe_time = started_at.elapsed().as_secs_f64();
-        if swipe_distance > 120.0 && swipe_time < 0.5 {
+        if crate::ui::finish_swipe_close(start_y, y) {
             self.start_close(window, cx);
+        } else {
+            cx.notify();
         }
     }
 }
@@ -482,15 +482,26 @@ impl Render for ControlWidget {
                     this.mouse_down = true;
                     let y = event.position.y.as_f32();
                     this.swipe_start = Some((y, Instant::now()));
-                    if y > HEADER_HEIGHT {
-                        this.swipe_ignore = true;
-                    }
+                    this.swipe_ignore = false;
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some(kind) = this.dragging_slider {
                     let val = Self::value_from_x(kind, event.position.x.as_f32());
                     this.set_slider_value(kind, val, cx);
+                    return;
+                }
+                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let Some((start_y, _)) = this.swipe_start else {
+                    return;
+                };
+                if !this.swipe_ignore {
+                    let h = window.viewport_size().height.as_f32();
+                    if crate::ui::update_swipe_close_drag(start_y, event.position.y.as_f32(), h) {
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
@@ -501,11 +512,8 @@ impl Render for ControlWidget {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
-                    this.mouse_down = false;
-                    this.dragging_slider = None;
-                    this.swipe_start = None;
-                    this.swipe_ignore = false;
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
                 }),
             )
             .child(self.render_slider_row(
