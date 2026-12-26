@@ -979,7 +979,7 @@ impl Render for TopBar {
             .h(px(BAR_HEIGHT))
             .pl(px(10.))
             .pr(px(4.))
-            .bg(rgba(0x000000d9))
+            .bg(rgba(0x000000ff))
             .font_family("Fira Sans")
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(0xffffff))
@@ -1028,7 +1028,7 @@ impl Render for TrayMenuPopup {
             .p(px(8.))
             .gap(px(2.))
             .rounded_b(px(12.))
-            .bg(rgba(0x000000d9))
+            .bg(rgba(0x000000ff))
             .text_sm()
             .text_color(rgb(0xffffff));
 

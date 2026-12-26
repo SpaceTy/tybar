@@ -480,7 +480,7 @@ impl Render for ControlWidget {
             .p(px(PADDING_X))
             .when(self.flush_right, |el| el.rounded_bl(px(12.)))
             .when(!self.flush_right, |el| el.rounded_b(px(12.)))
-            .bg(rgba(0x000000d9))
+            .bg(rgba(0x000000ff))
             .text_color(rgb(0xffffff))
             .text_sm()
             .on_mouse_down(

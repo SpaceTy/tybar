@@ -81,7 +81,7 @@ pub fn wrap_widget_animation_with_corners(
             svg()
                 .path(path)
                 .size(px(CORNER_SIZE))
-                .text_color(rgba(0x000000d9)),
+                .text_color(rgba(0x000000ff)),
         )
     };
 
