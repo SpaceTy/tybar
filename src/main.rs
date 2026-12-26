@@ -365,6 +365,77 @@ pub fn build_time_window_options(
     }
 }
 
+pub fn build_updates_window_options(
+    cx: &App,
+    item_count: usize,
+    right_margin_override: Option<f32>,
+    flush_right: bool,
+) -> WindowOptions {
+    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
+    let width = px(crate::ui::updates_window::UPDATES_WIDGET_WIDTH + fillet_extra);
+    let height = px(crate::ui::updates_window::updates_widget_height(item_count));
+    let window_size = Size { width, height };
+    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
+    let app_id = Some("com.updateswidget".to_string());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "updates-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::RIGHT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = match display {
+            Some(display) => {
+                let bounds = display.visible_bounds();
+                point(
+                    bounds.right() - width - px(right_margin),
+                    bounds.top() + px(top_margin),
+                )
+            }
+            None => point(px(right_margin), px(top_margin)),
+        };
+
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    }
+}
+
 pub fn build_control_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
@@ -372,7 +443,8 @@ pub fn build_control_window_options(
 ) -> WindowOptions {
     let fillet_extra = if flush_right { 36.0 } else { 72.0 };
     let width = px(crate::ui::control_window::CONTROL_WIDGET_WIDTH + fillet_extra);
-    let height = px(crate::ui::control_window::CONTROL_WIDGET_HEIGHT);
+    let has_kbd = crate::brightness::BrightnessService::get_kbd_brightness().is_ok();
+    let height = px(crate::ui::control_window::control_widget_height(has_kbd));
     let window_size = Size { width, height };
     let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
     let app_id = Some("com.controlwidget".to_string());
@@ -388,6 +460,81 @@ pub fn build_control_window_options(
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::LayerShell(LayerShellOptions {
                 namespace: "control-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::RIGHT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = match display {
+            Some(display) => {
+                let bounds = display.visible_bounds();
+                point(
+                    bounds.right() - width - px(right_margin),
+                    bounds.top() + px(top_margin),
+                )
+            }
+            None => point(px(right_margin), px(top_margin)),
+        };
+
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn build_sound_window_options(
+    cx: &App,
+    right_margin_override: Option<f32>,
+    flush_right: bool,
+    sink_count: usize,
+    source_count: usize,
+) -> WindowOptions {
+    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
+    let width = px(crate::ui::sound_window::SOUND_WIDGET_WIDTH + fillet_extra);
+    let height = px(crate::ui::sound_window::sound_widget_height(
+        sink_count,
+        source_count,
+    ));
+    let window_size = Size { width, height };
+    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
+    let app_id = Some("com.soundwidget".to_string());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "sound-widget".to_string(),
                 layer: Layer::Top,
                 anchor: Anchor::TOP | Anchor::RIGHT,
                 exclusive_zone: Some(px(0.)),

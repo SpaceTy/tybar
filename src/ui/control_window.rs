@@ -7,37 +7,36 @@ use gpui::{
     Window,
 };
 
-use crate::audio::AudioService;
 use crate::brightness::BrightnessService;
 use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
 pub const CONTROL_WIDGET_WIDTH: f32 = 350.0;
-pub const CONTROL_WIDGET_HEIGHT: f32 = 304.0;
+const CONTROL_PADDING: f32 = 8.0;
+const CONTROL_GAP: f32 = 4.0;
+const CONTROL_ROW_HEIGHT: f32 = 66.0;
+
+pub fn control_widget_height(has_kbd: bool) -> f32 {
+    let rows = if has_kbd { 2.0 } else { 1.0 };
+    (CONTROL_PADDING * 2.0 + rows * CONTROL_ROW_HEIGHT + (rows - 1.0) * CONTROL_GAP).round()
+}
 
 const HEADER_HEIGHT: f32 = 46.0;
 const TRACK_HEIGHT: f32 = 4.0;
 const THUMB_SIZE: f32 = 18.0;
-const PADDING_X: f32 = 8.0;
 const ROW_PADDING_X: f32 = 12.0;
 const ICON_WIDTH: f32 = 24.0;
 const ROW_GAP: f32 = 12.0;
-const MUTE_BUTTON_SIZE: f32 = 28.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SliderKind {
     ScreenBrightness,
     KbdBrightness,
-    OutputVolume,
-    InputVolume,
 }
 
 pub struct ControlWidget {
     screen_brightness: f64,
     kbd_brightness: f64,
-    output_volume: f64,
-    output_muted: bool,
-    input_volume: f64,
-    input_muted: bool,
+    has_kbd_brightness: bool,
     dragging_slider: Option<SliderKind>,
     mouse_down: bool,
     swipe_start: Option<(f32, Instant)>,
@@ -74,13 +73,11 @@ fn icon_button(
 
 impl ControlWidget {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, flush_right: bool) -> Self {
+        let has_kbd_brightness = BrightnessService::get_kbd_brightness().is_ok();
         let mut this = Self {
             screen_brightness: 0.0,
             kbd_brightness: 0.0,
-            output_volume: 0.0,
-            output_muted: false,
-            input_volume: 0.0,
-            input_muted: false,
+            has_kbd_brightness,
             dragging_slider: None,
             mouse_down: false,
             swipe_start: None,
@@ -137,16 +134,12 @@ impl ControlWidget {
 
         // Defer reading values until after the first frame is presented.
         cx.spawn(async move |this, cx| {
-            let (screen, kbd, out_vol, out_mute, in_vol, in_mute) = cx
+            let (screen, kbd) = cx
                 .background_executor()
                 .spawn(async move {
                     let screen = BrightnessService::get_screen_brightness().ok();
                     let kbd = BrightnessService::get_kbd_brightness().ok();
-                    let out_vol = AudioService::get_sink_volume().ok();
-                    let out_mute = AudioService::get_sink_mute().ok();
-                    let in_vol = AudioService::get_source_volume().ok();
-                    let in_mute = AudioService::get_source_mute().ok();
-                    (screen, kbd, out_vol, out_mute, in_vol, in_mute)
+                    (screen, kbd)
                 })
                 .await;
 
@@ -156,18 +149,6 @@ impl ControlWidget {
                 }
                 if let Some(v) = kbd {
                     this.kbd_brightness = v;
-                }
-                if let Some(v) = out_vol {
-                    this.output_volume = v;
-                }
-                if let Some(m) = out_mute {
-                    this.output_muted = m;
-                }
-                if let Some(v) = in_vol {
-                    this.input_volume = v;
-                }
-                if let Some(m) = in_mute {
-                    this.input_muted = m;
                 }
                 cx.notify();
             });
@@ -195,20 +176,14 @@ impl ControlWidget {
         .detach();
     }
 
-    fn slider_x_bounds(kind: SliderKind) -> (f32, f32) {
-        let has_mute = matches!(kind, SliderKind::OutputVolume | SliderKind::InputVolume);
-        let left = PADDING_X + ROW_PADDING_X + ICON_WIDTH + ROW_GAP;
-        let mute_space = if has_mute {
-            MUTE_BUTTON_SIZE + ROW_GAP
-        } else {
-            0.0
-        };
-        let right = CONTROL_WIDGET_WIDTH - PADDING_X - ROW_PADDING_X - mute_space;
+    fn slider_x_bounds() -> (f32, f32) {
+        let left = CONTROL_PADDING + ROW_PADDING_X + ICON_WIDTH + ROW_GAP;
+        let right = CONTROL_WIDGET_WIDTH - CONTROL_PADDING - ROW_PADDING_X;
         (left, right.max(left + 1.0))
     }
 
-    fn value_from_x(kind: SliderKind, x: f32) -> f64 {
-        let (left, right) = Self::slider_x_bounds(kind);
+    fn value_from_x(x: f32) -> f64 {
+        let (left, right) = Self::slider_x_bounds();
         let ratio = ((x - left) / (right - left)).clamp(0.0, 1.0);
         (ratio as f64) * 100.0
     }
@@ -218,8 +193,6 @@ impl ControlWidget {
         match kind {
             SliderKind::ScreenBrightness => self.screen_brightness = clamped,
             SliderKind::KbdBrightness => self.kbd_brightness = clamped,
-            SliderKind::OutputVolume => self.output_volume = clamped,
-            SliderKind::InputVolume => self.input_volume = clamped,
         }
         cx.notify();
 
@@ -228,37 +201,9 @@ impl ControlWidget {
                 let res = match kind {
                     SliderKind::ScreenBrightness => BrightnessService::set_screen_brightness(clamped),
                     SliderKind::KbdBrightness => BrightnessService::set_kbd_brightness(clamped),
-                    SliderKind::OutputVolume => AudioService::set_sink_volume(clamped),
-                    SliderKind::InputVolume => AudioService::set_source_volume(clamped),
                 };
                 if let Err(err) = res {
                     eprintln!("Failed to set {kind:?}: {err:#}");
-                }
-            })
-            .detach();
-    }
-
-    fn toggle_output_mute(&mut self, cx: &mut Context<Self>) {
-        let mute = !self.output_muted;
-        self.output_muted = mute;
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = AudioService::set_sink_mute(mute) {
-                    eprintln!("Failed to set output mute: {err:#}");
-                }
-            })
-            .detach();
-    }
-
-    fn toggle_input_mute(&mut self, cx: &mut Context<Self>) {
-        let mute = !self.input_muted;
-        self.input_muted = mute;
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = AudioService::set_source_mute(mute) {
-                    eprintln!("Failed to set input mute: {err:#}");
                 }
             })
             .detach();
@@ -286,28 +231,22 @@ impl ControlWidget {
         icon_path: &'static str,
         title: &'static str,
         value: f64,
-        mute_state: Option<(&'static str, bool)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pct = value.clamp(0.0, 100.0);
-        let is_muted = mute_state.map(|(_, m)| m).unwrap_or(false);
-        let fill_color = if is_muted {
-            rgba(0xffffff4d)
-        } else {
-            rgb(0x3584e4)
-        };
-        let (track_left, track_right) = Self::slider_x_bounds(kind);
+        let fill_color = rgb(0x3584e4);
+        let (track_left, track_right) = Self::slider_x_bounds();
         let track_width = (track_right - track_left).max(1.0);
         let thumb_offset = ((pct / 100.0) as f32 * (track_width - THUMB_SIZE)).max(0.0);
 
-        let mut row = div()
+        div()
             .id(id)
             .flex()
             .flex_row()
             .items_center()
             .gap(px(ROW_GAP))
             .px(px(ROW_PADDING_X))
-            .py(px(10.))
+            .h(px(CONTROL_ROW_HEIGHT))
             .child(
                 div()
                     .w(px(ICON_WIDTH))
@@ -318,11 +257,7 @@ impl ControlWidget {
                         svg()
                             .path(icon_path)
                             .size(px(20.))
-                            .text_color(if is_muted {
-                                rgba(0xffffff80)
-                            } else {
-                                rgb(0xffffff)
-                            }),
+                            .text_color(rgb(0xffffff)),
                     ),
             )
             .child(
@@ -351,7 +286,7 @@ impl ControlWidget {
                                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                     this.dragging_slider = Some(kind);
                                     this.swipe_ignore = true;
-                                    let val = Self::value_from_x(kind, event.position.x.as_f32());
+                                    let val = Self::value_from_x(event.position.x.as_f32());
                                     this.set_slider_value(kind, val, cx);
                                 }),
                             )
@@ -382,49 +317,7 @@ impl ControlWidget {
                                     .border_color(rgba(0xffffff40)),
                             ),
                     ),
-            );
-
-        if let Some((mute_icon_path, muted)) = mute_state {
-            let btn_id = match kind {
-                SliderKind::OutputVolume => "output-mute-btn",
-                SliderKind::InputVolume => "input-mute-btn",
-                _ => "mute-btn",
-            };
-            row = row.child(
-                div()
-                    .id(btn_id)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(MUTE_BUTTON_SIZE))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0xffffff1a)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
-                            this.swipe_ignore = true;
-                            match kind {
-                                SliderKind::OutputVolume => this.toggle_output_mute(cx),
-                                SliderKind::InputVolume => this.toggle_input_mute(cx),
-                                _ => {}
-                            }
-                        }),
-                    )
-                    .child(
-                        svg()
-                            .path(mute_icon_path)
-                            .size(px(18.))
-                            .text_color(if muted {
-                                rgb(0xf38ba8)
-                            } else {
-                                rgb(0xffffff)
-                            }),
-                    ),
-            );
-        }
-
-        row
+            )
     }
 
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -451,17 +344,6 @@ impl ControlWidget {
 
 impl Render for ControlWidget {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let out_mute_icon = if self.output_muted {
-            "icons/audio-volume-muted.svg"
-        } else {
-            "icons/audio-volume-high.svg"
-        };
-        let in_mute_icon = if self.input_muted {
-            "icons/microphone-sensitivity-muted.svg"
-        } else {
-            "icons/audio-input-microphone.svg"
-        };
-
         let body = div()
             .id("control-root")
             .flex_1()
@@ -469,8 +351,8 @@ impl Render for ControlWidget {
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(4.))
-            .p(px(PADDING_X))
+            .gap(px(CONTROL_GAP))
+            .p(px(CONTROL_PADDING))
             .when(self.flush_right, |el| el.rounded_bl(px(12.)))
             .when(!self.flush_right, |el| el.rounded_b(px(12.)))
             .bg(rgba(0x000000ff))
@@ -487,7 +369,7 @@ impl Render for ControlWidget {
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some(kind) = this.dragging_slider {
-                    let val = Self::value_from_x(kind, event.position.x.as_f32());
+                    let val = Self::value_from_x(event.position.x.as_f32());
                     this.set_slider_value(kind, val, cx);
                     return;
                 }
@@ -522,42 +404,23 @@ impl Render for ControlWidget {
                 "icons/display-brightness.svg",
                 "Screen Brightness",
                 self.screen_brightness,
-                None,
                 cx,
             ))
-            .child(self.render_slider_row(
-                "kbd-brightness",
-                SliderKind::KbdBrightness,
-                "icons/input-keyboard.svg",
-                "Keyboard Brightness",
-                self.kbd_brightness,
-                None,
-                cx,
-            ))
-            .child(div().h(px(1.)).w_full().bg(rgba(0xffffff33)))
-            .child(self.render_slider_row(
-                "output-volume",
-                SliderKind::OutputVolume,
-                out_mute_icon,
-                "Output Volume",
-                self.output_volume,
-                Some((out_mute_icon, self.output_muted)),
-                cx,
-            ))
-            .child(self.render_slider_row(
-                "input-volume",
-                SliderKind::InputVolume,
-                in_mute_icon,
-                "Input Volume",
-                self.input_volume,
-                Some((in_mute_icon, self.input_muted)),
-                cx,
-            ));
+            .when(self.has_kbd_brightness, |el| {
+                el.child(self.render_slider_row(
+                    "kbd-brightness",
+                    SliderKind::KbdBrightness,
+                    "icons/input-keyboard.svg",
+                    "Keyboard Brightness",
+                    self.kbd_brightness,
+                    cx,
+                ))
+            });
 
         wrap_widget_animation_with_corners(
             "control-widget",
             self.close_started.is_some(),
-            CONTROL_WIDGET_HEIGHT,
+            control_widget_height(self.has_kbd_brightness),
             self.flush_right,
             body,
         )

@@ -18,12 +18,14 @@ use crate::bluetooth::BluetoothService;
 use crate::config::Config;
 use crate::tray::{TrayItem, TrayMenu, TrayService};
 use crate::ui::control_window::{ControlWidget, CONTROL_WIDGET_WIDTH};
+use crate::ui::sound_window::{SoundWidget, SOUND_WIDGET_WIDTH};
 use crate::ui::hardware_window::{
     HardwareHistory, HardwareSnapshot, HardwareWidget, HARDWARE_WIDGET_WIDTH,
 };
 use crate::ui::time_window::{
     spawn_timer_sound_loop, stop_timer_sound, TimeWidget, TimerState, TIME_WIDGET_WIDTH,
 };
+use crate::ui::updates_window::{UpdatesState, UpdatesWidget, UPDATES_WIDGET_WIDTH};
 use crate::ui::wifi_window::WifiWidget;
 use crate::ui::window::BluetoothWidget;
 use crate::ui::{
@@ -100,6 +102,9 @@ pub struct TopBar {
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     control_window: Option<WindowHandle<ControlWidget>>,
+    sound_window: Option<WindowHandle<SoundWidget>>,
+    updates_window: Option<WindowHandle<UpdatesWidget>>,
+    updates_state: Arc<Mutex<UpdatesState>>,
     hw_window: Option<WindowHandle<HardwareWidget>>,
     time_window: Option<WindowHandle<TimeWidget>>,
     timer_state: Arc<Mutex<TimerState>>,
@@ -141,6 +146,9 @@ impl TopBar {
             hovered: None,
             bt_window: None,
             control_window: None,
+            sound_window: None,
+            updates_window: None,
+            updates_state: Arc::new(Mutex::new(UpdatesState::default())),
             hw_window: None,
             time_window: None,
             timer_state: Arc::new(Mutex::new(TimerState::default())),
@@ -475,12 +483,28 @@ impl TopBar {
                     self.time_window = None;
                 }
             }
+            "updates" => {
+                if let Some(h) = &self.updates_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.updates_window = None;
+                }
+            }
             "exit" => {
                 if let Some(h) = &self.control_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
                     }
                     self.control_window = None;
+                }
+            }
+            "audio" => {
+                if let Some(h) = &self.sound_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.sound_window = None;
                 }
             }
             _ => {}
@@ -510,8 +534,18 @@ impl TopBar {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
+            "updates" => {
+                if let Some(h) = self.updates_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
             "exit" => {
                 if let Some(h) = self.control_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "audio" => {
+                if let Some(h) = self.sound_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
@@ -770,6 +804,51 @@ impl TopBar {
         .detach();
     }
 
+    fn toggle_updates_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.updates_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("updates", event);
+        let raw_right_margin = pos.right_distance - (UPDATES_WIDGET_WIDTH + 72.0) / 2.0;
+        let flush_right = raw_right_margin <= 0.0;
+        let right_margin = raw_right_margin.max(0.0).round();
+        let initial_count = {
+            let guard = self.updates_state.lock().unwrap();
+            if guard.fetched {
+                guard.updates.len()
+            } else {
+                self.state.updates as usize
+            }
+        };
+        let options = crate::build_updates_window_options(
+            cx,
+            initial_count,
+            Some(right_margin),
+            flush_right,
+        );
+        let shared_state = self.updates_state.clone();
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| UpdatesWidget::new(window, cx, shared_state, flush_right))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.updates_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn toggle_control_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if let Some(handle) = self.control_window.take() {
             if handle
@@ -795,6 +874,45 @@ impl TopBar {
             if let Ok(handle) = open_task.await {
                 let _ = this.update(cx, |this, _| {
                     this.control_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_sound_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.sound_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("audio", event);
+        let raw_right_margin = pos.right_distance - (SOUND_WIDGET_WIDTH + 72.0) / 2.0;
+        let flush_right = raw_right_margin <= 0.0;
+        let right_margin = raw_right_margin.max(0.0).round();
+        let sinks = crate::audio::AudioService::list_sinks().unwrap_or_default();
+        let sources = crate::audio::AudioService::list_sources().unwrap_or_default();
+        let options = crate::build_sound_window_options(
+            cx,
+            Some(right_margin),
+            flush_right,
+            sinks.len(),
+            sources.len(),
+        );
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| SoundWidget::new(window, cx, sinks, sources, flush_right))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.sound_window = Some(handle);
                 });
             }
         })
@@ -1282,8 +1400,10 @@ impl Render for TopBar {
             );
         }
 
-        // Right: updates (blue icon, white text — matches Waybar)
-        let updates = self
+        // Right: updates (blue icon, white text — blinks when pacman awaits Yes/No)
+        let updates_alerting = self.updates_window.is_none()
+            && self.updates_state.lock().unwrap().needs_attention();
+        let updates_base = self
             .module_pill(
                 "updates",
                 Some(("icons/download.svg", 0x89b4fa)),
@@ -1293,9 +1413,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("updates", event);
-                    spawn_detached("kitty", &["-e", "sudo", "pacman", "-Syu"]);
+                cx.listener(|this, event, _, cx| {
+                    this.toggle_updates_widget(event, cx);
                 }),
             )
             .on_mouse_down(
@@ -1305,6 +1424,28 @@ impl Render for TopBar {
                     spawn_detached("pamac-manager", &[]);
                 }),
             );
+        let updates = if updates_alerting {
+            updates_base
+                .text_color(rgb(0xf38ba8))
+                .with_animation(
+                    "updates-confirm-alert",
+                    Animation::new(Duration::from_millis(800)).repeat(),
+                    |el, delta| {
+                        let wave = (delta * std::f32::consts::TAU).sin().abs();
+                        let alpha = (0.18 + wave * 0.42).clamp(0.0, 1.0);
+                        let bg = gpui::Rgba {
+                            r: 0xf3 as f32 / 255.0,
+                            g: 0x8b as f32 / 255.0,
+                            b: 0xa8 as f32 / 255.0,
+                            a: alpha,
+                        };
+                        el.bg(bg)
+                    },
+                )
+                .into_any_element()
+        } else {
+            updates_base.into_any_element()
+        };
 
         // Right: pulseaudio (blue/red icon, white text)
         let (vol_icon, vol_color) = if s.volume_muted {
@@ -1322,9 +1463,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("audio", event);
-                    spawn_detached("pavucontrol", &[]);
+                cx.listener(|this, event, _, cx| {
+                    this.toggle_sound_widget(event, cx);
                 }),
             );
 
@@ -1641,7 +1781,15 @@ impl Render for TopBar {
                     return;
                 }
 
-                let candidates = ["network", "bluetooth", "hardware", "clock", "exit"];
+                let candidates = [
+                    "network",
+                    "bluetooth",
+                    "hardware",
+                    "clock",
+                    "updates",
+                    "audio",
+                    "exit",
+                ];
                 let closest = {
                     let bounds_map = this.pill_bounds.lock().ok();
                     candidates
@@ -1692,9 +1840,19 @@ impl Render for TopBar {
                             this.toggle_time_widget(&synth_event, cx);
                         }
                     }
+                    "updates" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_updates_widget(&synth_event, cx);
+                        }
+                    }
                     "exit" => {
                         if !this.notify_swipe_widget(target, cx) {
                             this.toggle_control_widget(&synth_event, cx);
+                        }
+                    }
+                    "audio" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_sound_widget(&synth_event, cx);
                         }
                     }
                     _ => {}

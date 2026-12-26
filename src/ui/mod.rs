@@ -1,7 +1,9 @@
 pub mod control_window;
 pub mod device_row;
 pub mod hardware_window;
+pub mod sound_window;
 pub mod time_window;
+pub mod updates_window;
 pub mod wifi_window;
 pub mod window;
 
