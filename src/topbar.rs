@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
-    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, svg, App, AppContext,
-    Bounds, Context, FontWeight, MouseButton, MouseDownEvent, ScrollEvent, SharedString, Size,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, svg, Animation,
+    AnimationExt, App, AppContext, Bounds, Context, FontWeight, MouseButton, MouseDownEvent,
+    ScrollEvent, SharedString, Size, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions,
 };
 use serde::Serialize;
 
@@ -17,8 +18,9 @@ use crate::bluetooth::BluetoothService;
 use crate::config::Config;
 use crate::tray::{TrayItem, TrayMenu, TrayService};
 use crate::ui::control_window::{ControlWidget, CONTROL_WIDGET_WIDTH};
+use crate::ui::hardware_window::{HardwareSnapshot, HardwareWidget, HARDWARE_WIDGET_WIDTH};
 use crate::ui::window::BluetoothWidget;
-use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::{macos_swipe_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
 const BAR_HEIGHT: f32 = 28.0;
 const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
@@ -71,6 +73,7 @@ pub struct TopBar {
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     control_window: Option<WindowHandle<ControlWidget>>,
+    hw_window: Option<WindowHandle<HardwareWidget>>,
     tray_menu_window: Option<WindowHandle<TrayMenuPopup>>,
     bluetooth_service: Arc<Mutex<BluetoothService>>,
     tray_service: Option<Arc<TrayService>>,
@@ -98,6 +101,7 @@ impl TopBar {
             hovered: None,
             bt_window: None,
             control_window: None,
+            hw_window: None,
             tray_menu_window: None,
             bluetooth_service,
             tray_service,
@@ -287,6 +291,47 @@ impl TopBar {
             if let Ok(handle) = open_task.await {
                 let _ = this.update(cx, |this, _| {
                     this.bt_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn hardware_snapshot(&self) -> HardwareSnapshot {
+        HardwareSnapshot {
+            cpu_pct: self.state.cpu_pct,
+            mem_pct: self.state.mem_pct,
+            disk_pct: self.state.disk_pct,
+            power_watts: self.state.power_watts.clone(),
+        }
+    }
+
+    fn toggle_hardware_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.hw_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("hardware", event);
+        let raw_right_margin = pos.right_distance - (HARDWARE_WIDGET_WIDTH + 72.0) / 2.0;
+        let flush_right = raw_right_margin <= 0.0;
+        let right_margin = raw_right_margin.max(0.0).round();
+        let options = crate::build_hardware_window_options(cx, Some(right_margin), flush_right);
+        let snapshot = self.hardware_snapshot();
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| HardwareWidget::new(window, cx, snapshot, flush_right))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.hw_window = Some(handle);
                 });
             }
         })
@@ -836,71 +881,110 @@ impl Render for TopBar {
             )
             .gap(px(10.));
 
-        // Right: group/hardware drawer
+        // Right: group/hardware (left-click widget, right-click inline drawer to the left of the icon)
         let hw_hovered = self.hovered.as_deref() == Some("hardware");
+        let hw_chip = |label: &'static str, value: String, color: gpui::Rgba| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(rgba(0xffffff14))
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(value),
+                )
+        };
+
         let mut hardware = div()
             .id("hardware")
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.))
-            .px(px(6.))
-            .py(px(1.))
-            .rounded(px(15.))
-            .cursor_pointer()
-            .bg(if hw_hovered {
-                rgba(0xccccccff)
-            } else {
-                rgba(0x00000000)
-            })
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.hovered = Some("hardware".to_string());
-                } else if this.hovered.as_deref() == Some("hardware") {
-                    this.hovered = None;
-                }
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event, _, cx| {
-                    this.record_position("hardware", event);
-                    this.hardware_expanded = !this.hardware_expanded;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(rgb(0xcba6f7))
-                    .child(""),
-            );
+            .rounded_full()
+            .when(self.hardware_expanded, |el| {
+                el.bg(rgba(0xffffff14))
+                    .border_1()
+                    .border_color(rgba(0xcba6f755))
+                    .pl(px(4.))
+            });
 
         if self.hardware_expanded {
-            hardware = hardware.child(
-                div()
-                    .id("hardware-drawer")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xffffff))
-                    .border_b_2()
-                    .border_color(rgb(0x89b4fa))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|_, _, _, _| {
-                            spawn_detached("alacritty", &["-e", "htop"]);
-                        }),
-                    )
-                    .child(format!(
-                        "D {}% / C {}% / M {}% / P {}",
-                        s.disk_pct, s.cpu_pct, s.mem_pct, s.power_watts
-                    )),
-            );
+            let drawer = div()
+                .id("hardware-drawer")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.))
+                .overflow_hidden()
+                .child(hw_chip("C", format!("{}%", s.cpu_pct), rgb(0x89b4fa)))
+                .child(hw_chip("M", format!("{}%", s.mem_pct), rgb(0xcba6f7)))
+                .child(hw_chip("D", format!("{}%", s.disk_pct), rgb(0x94e2d5)))
+                .child(hw_chip("P", s.power_watts.clone(), rgb(0xf9e2af)))
+                .with_animation(
+                    "hardware-drawer-open",
+                    Animation::new(Duration::from_millis(260)).with_easing(macos_swipe_ease),
+                    |el, delta| el.w(px(delta * 215.0)).opacity(delta),
+                );
+            hardware = hardware.child(drawer);
         }
+
+        hardware = hardware.child(
+            div()
+                .id("hardware-button")
+                .flex()
+                .flex_row()
+                .items_center()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(15.))
+                .cursor_pointer()
+                .bg(if hw_hovered {
+                    rgba(0xccccccff)
+                } else {
+                    rgba(0x00000000)
+                })
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hovered = Some("hardware".to_string());
+                    } else if this.hovered.as_deref() == Some("hardware") {
+                        this.hovered = None;
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event, _, cx| {
+                        this.toggle_hardware_widget(event, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event, _, cx| {
+                        this.record_position("hardware", event);
+                        this.hardware_expanded = !this.hardware_expanded;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(rgb(0xcba6f7))
+                        .child(""),
+                ),
+        );
 
         // Right: clock
         let clock = self
@@ -1444,6 +1528,7 @@ pub fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
             show: true,
             is_resizable: false,
             is_movable: false,
+            inactive_frame_interval: None,
             ..Default::default()
         }
     } else {
@@ -1458,6 +1543,7 @@ pub fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
             focus: false,
             show: true,
             is_resizable: false,
+            inactive_frame_interval: None,
             ..Default::default()
         }
     };

@@ -1,5 +1,6 @@
 pub mod control_window;
 pub mod device_row;
+pub mod hardware_window;
 pub mod window;
 
 use std::sync::OnceLock;

@@ -1,0 +1,656 @@
+use std::f32::consts::PI;
+use std::fs;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, point, px, rgb, rgba, size, Context, FontWeight, MouseButton, MouseDownEvent,
+    MouseUpEvent, PathBuilder, Render, Subscription, Window,
+};
+
+use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+
+pub const HARDWARE_WIDGET_WIDTH: f32 = 248.0;
+pub const HARDWARE_WIDGET_HEIGHT: f32 = 218.0;
+const CPU_GRAPH_EXTRA_HEIGHT: f32 = 96.0;
+const HISTORY_LEN: usize = 30;
+
+#[derive(Debug, Clone, Default)]
+pub struct HardwareSnapshot {
+    pub cpu_pct: u32,
+    pub mem_pct: u32,
+    pub disk_pct: u32,
+    pub power_watts: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExtraHardwareInfo {
+    mem_used_gb: f32,
+    mem_total_gb: f32,
+    disk_used_gb: f32,
+    disk_total_gb: f32,
+    core_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetricKind {
+    Cpu,
+    Memory,
+    Disk,
+    Power,
+}
+
+pub struct HardwareWidget {
+    stats: HardwareSnapshot,
+    extra: ExtraHardwareInfo,
+    core_history: Vec<Vec<f32>>,
+    prev_cores: Vec<(u64, u64)>,
+    hovered_metric: Option<MetricKind>,
+    cpu_expanded: bool,
+    mouse_down: bool,
+    swipe_start: Option<(f32, Instant)>,
+    was_active: bool,
+    close_started: Option<Instant>,
+    flush_right: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn read_core_times() -> Vec<(u64, u64)> {
+    let Ok(content) = fs::read_to_string("/proc/stat") else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|line| {
+            let mut parts = line.split_whitespace();
+            matches!(parts.next(), Some(name) if name.starts_with("cpu") && name.len() > 3)
+        })
+        .filter_map(|line| {
+            let nums: Vec<u64> = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if nums.len() < 4 {
+                return None;
+            }
+            let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+            let total: u64 = nums.iter().sum();
+            Some((total, idle))
+        })
+        .collect()
+}
+
+fn read_extra_info() -> ExtraHardwareInfo {
+    let mut info = ExtraHardwareInfo::default();
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        let mut total_kb = 0.0_f32;
+        let mut avail_kb = 0.0_f32;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+            }
+        }
+        info.mem_total_gb = total_kb / (1024.0 * 1024.0);
+        info.mem_used_gb = (total_kb - avail_kb).max(0.0) / (1024.0 * 1024.0);
+    }
+    if let Ok(out) = Command::new("df").args(["-B1", "/"]).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = text.lines().nth(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 {
+                let total_b = cols[1].parse::<f64>().unwrap_or(0.0);
+                let used_b = cols[2].parse::<f64>().unwrap_or(0.0);
+                info.disk_total_gb = (total_b / 1_073_741_824.0) as f32;
+                info.disk_used_gb = (used_b / 1_073_741_824.0) as f32;
+            }
+        }
+    }
+    info.core_count = read_core_times().len();
+    info
+}
+
+fn core_color(index: usize) -> gpui::Rgba {
+    const PALETTE: [u32; 8] = [
+        0x89b4fa, 0xcba6f7, 0x94e2d5, 0xf9e2af, 0xf38ba8, 0xa6e3a1, 0xfab387, 0x74c7ec,
+    ];
+    rgb(PALETTE[index % PALETTE.len()])
+}
+
+fn draw_ring_arc(
+    center: gpui::Point<gpui::Pixels>,
+    radius: f32,
+    start_angle: f32,
+    sweep: f32,
+    stroke: f32,
+    color: gpui::Rgba,
+    window: &mut Window,
+) {
+    let segments = 40usize;
+    if sweep <= 0.0 {
+        return;
+    }
+    let mut builder = PathBuilder::stroke(px(stroke));
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let angle = start_angle + sweep * t;
+        let p = point(
+            center.x + px(radius * angle.cos()),
+            center.y + px(radius * angle.sin()),
+        );
+        if i == 0 {
+            builder.move_to(p);
+        } else {
+            builder.line_to(p);
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+impl HardwareWidget {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        stats: HardwareSnapshot,
+        flush_right: bool,
+    ) -> Self {
+        let prev_cores = read_core_times();
+        let extra = read_extra_info();
+        let core_history = vec![Vec::new(); prev_cores.len()];
+
+        let mut this = Self {
+            stats,
+            extra,
+            core_history,
+            prev_cores,
+            hovered_metric: None,
+            cpu_expanded: false,
+            mouse_down: false,
+            swipe_start: None,
+            was_active: window.is_window_active(),
+            close_started: None,
+            flush_right,
+            _subscriptions: Vec::new(),
+        };
+
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+                return;
+            }
+            if !this.was_active {
+                return;
+            }
+            if !this.mouse_down {
+                this.start_close(window, cx);
+                return;
+            }
+
+            cx.spawn_in(window, async move |this, cx| {
+                for _ in 0..10 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let should_stop = match this.update_in(cx, |this, window, cx| {
+                        if window.is_window_active() {
+                            return true;
+                        }
+                        if !this.mouse_down {
+                            this.start_close(window, cx);
+                            return true;
+                        }
+                        false
+                    }) {
+                        Ok(stop) => stop,
+                        Err(_) => true,
+                    };
+                    if should_stop {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        });
+        this._subscriptions.push(activation_subscription);
+
+        // Live 1s poll for per-core CPU history and memory/disk details
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(1))
+                .await;
+            let (curr_cores, extra) = cx
+                .background_executor()
+                .spawn(async move { (read_core_times(), read_extra_info()) })
+                .await;
+            let ok = this
+                .update(cx, |this, cx| {
+                    if this.core_history.len() != curr_cores.len() {
+                        this.core_history = vec![Vec::new(); curr_cores.len()];
+                    }
+                    for (i, &(total, idle)) in curr_cores.iter().enumerate() {
+                        let usage = if let Some(&(pt, pi)) = this.prev_cores.get(i) {
+                            let dt = total.saturating_sub(pt);
+                            let di = idle.saturating_sub(pi);
+                            if dt > 0 {
+                                ((dt.saturating_sub(di)) as f32 / dt as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        let hist = &mut this.core_history[i];
+                        hist.push(usage);
+                        if hist.len() > HISTORY_LEN {
+                            hist.remove(0);
+                        }
+                    }
+                    this.prev_cores = curr_cores;
+                    this.extra = extra;
+                    cx.notify();
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+        })
+        .detach();
+
+        this
+    }
+
+    pub fn update_stats(&mut self, stats: HardwareSnapshot, cx: &mut Context<Self>) {
+        self.stats = stats;
+        cx.notify();
+    }
+
+    pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_started.is_some() {
+            return;
+        }
+        self.close_started = Some(Instant::now());
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(WIDGET_CLOSE_DURATION)
+                .await;
+            let _ = this.update_in(cx, |_this, window, _cx| {
+                window.remove_window();
+            });
+        })
+        .detach();
+    }
+
+    fn current_height(&self) -> f32 {
+        if self.cpu_expanded {
+            HARDWARE_WIDGET_HEIGHT + CPU_GRAPH_EXTRA_HEIGHT
+        } else {
+            HARDWARE_WIDGET_HEIGHT
+        }
+    }
+
+    fn toggle_cpu_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cpu_expanded = !self.cpu_expanded;
+        let fillet_extra = if self.flush_right { 36.0 } else { 72.0 };
+        window.resize(size(
+            px(HARDWARE_WIDGET_WIDTH + fillet_extra),
+            px(self.current_height()),
+        ));
+        cx.notify();
+    }
+
+    fn render_ring_card(
+        &self,
+        id: &'static str,
+        kind: MetricKind,
+        label: &'static str,
+        value_text: String,
+        pct: u32,
+        accent: gpui::Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_hovered = self.hovered_metric == Some(kind)
+            || (kind == MetricKind::Cpu && self.cpu_expanded);
+        let ratio = (pct.min(100) as f32) / 100.0;
+        let ring_size = 58.0;
+
+        let mut card = div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.))
+            .flex_1()
+            .py(px(6.))
+            .px(px(4.))
+            .rounded(px(8.))
+            .bg(if is_hovered {
+                rgba(0xffffff14)
+            } else {
+                rgba(0x00000000)
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered_metric = Some(kind);
+                } else if this.hovered_metric == Some(kind) {
+                    this.hovered_metric = None;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .relative()
+                    .size(px(ring_size))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let center = bounds.center();
+                                let radius = (bounds
+                                    .size
+                                    .width
+                                    .as_f32()
+                                    .min(bounds.size.height.as_f32())
+                                    / 2.0)
+                                    - 4.5;
+                                draw_ring_arc(
+                                    center,
+                                    radius,
+                                    -PI / 2.0,
+                                    2.0 * PI,
+                                    5.0,
+                                    rgba(0xffffff1f),
+                                    window,
+                                );
+                                draw_ring_arc(
+                                    center,
+                                    radius,
+                                    -PI / 2.0,
+                                    2.0 * PI * ratio,
+                                    5.0,
+                                    accent,
+                                    window,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(value_text),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(accent)
+                    .child(label),
+            );
+
+        if kind == MetricKind::Cpu {
+            card = card.cursor_pointer().on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_cpu_graph(window, cx);
+            }));
+        }
+
+        card
+    }
+
+    fn render_cpu_graph(&self) -> impl IntoElement {
+        let history = self.core_history.clone();
+        let cores = history.len();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(6.))
+            .pt(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgba(0xffffffcc))
+                            .child(format!("Per-core CPU ({cores})")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0xffffff80))
+                            .child("30s"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(66.))
+                    .rounded(px(6.))
+                    .bg(rgba(0xffffff0f))
+                    .overflow_hidden()
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let w = bounds.size.width.as_f32().max(1.0);
+                            let h = bounds.size.height.as_f32().max(1.0);
+                            let pad = 4.0;
+                            let plot_h = (h - pad * 2.0).max(1.0);
+                            let step_x = w / (HISTORY_LEN.saturating_sub(1).max(1) as f32);
+
+                            for (core_idx, series) in history.iter().enumerate() {
+                                if series.len() < 2 {
+                                    continue;
+                                }
+                                let mut builder = PathBuilder::stroke(px(1.25));
+                                let offset = HISTORY_LEN.saturating_sub(series.len());
+                                for (i, &val) in series.iter().enumerate() {
+                                    let x = bounds.origin.x + px((offset + i) as f32 * step_x);
+                                    let y = bounds.origin.y
+                                        + px(pad + (1.0 - val.clamp(0.0, 1.0)) * plot_h);
+                                    let p = point(x, y);
+                                    if i == 0 {
+                                        builder.move_to(p);
+                                    } else {
+                                        builder.line_to(p);
+                                    }
+                                }
+                                if let Ok(path) = builder.build() {
+                                    window.paint_path(path, core_color(core_idx));
+                                }
+                            }
+                        },
+                    ).size_full()),
+            )
+    }
+
+    fn hover_detail_text(&self) -> String {
+        let power_text = if self.stats.power_watts.is_empty() {
+            "—".to_string()
+        } else {
+            self.stats.power_watts.clone()
+        };
+        match self.hovered_metric {
+            Some(MetricKind::Cpu) => format!(
+                "{} cores · {}% (click for graph)",
+                self.extra.core_count, self.stats.cpu_pct
+            ),
+            Some(MetricKind::Memory) => {
+                if self.extra.mem_total_gb > 0.0 {
+                    format!(
+                        "{:.1} / {:.1} GB ({}%)",
+                        self.extra.mem_used_gb, self.extra.mem_total_gb, self.stats.mem_pct
+                    )
+                } else {
+                    format!("Memory · {}%", self.stats.mem_pct)
+                }
+            }
+            Some(MetricKind::Disk) => {
+                if self.extra.disk_total_gb > 0.0 {
+                    format!(
+                        "{:.0} / {:.0} GB ({}%)",
+                        self.extra.disk_used_gb, self.extra.disk_total_gb, self.stats.disk_pct
+                    )
+                } else {
+                    format!("Disk · {}%", self.stats.disk_pct)
+                }
+            }
+            Some(MetricKind::Power) => format!("Power draw · {power_text}"),
+            None => "Hover metric · click CPU for graph".to_string(),
+        }
+    }
+
+    fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.mouse_down = false;
+        let Some((start_y, started_at)) = self.swipe_start.take() else {
+            return;
+        };
+        if start_y - y > 120.0 && started_at.elapsed().as_secs_f64() < 0.5 {
+            self.start_close(window, cx);
+        }
+    }
+}
+
+impl Render for HardwareWidget {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let power_text = if self.stats.power_watts.is_empty() {
+            "—".to_string()
+        } else {
+            self.stats.power_watts.clone()
+        };
+        let power_pct = power_text
+            .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+            .parse::<f32>()
+            .map(|w| ((w / 45.0) * 100.0).clamp(0.0, 100.0) as u32)
+            .unwrap_or(0);
+
+        let body = div()
+            .id("hardware-widget-root")
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(4.))
+            .p(px(6.))
+            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
+            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
+            .bg(rgba(0x000000ff))
+            .text_color(rgb(0xffffff))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
+                    this.mouse_down = true;
+                    this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
+                    this.mouse_down = false;
+                    this.swipe_start = None;
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .child(self.render_ring_card(
+                        "hw-cpu",
+                        MetricKind::Cpu,
+                        "CPU",
+                        format!("{}%", self.stats.cpu_pct),
+                        self.stats.cpu_pct,
+                        rgb(0x89b4fa),
+                        cx,
+                    ))
+                    .child(self.render_ring_card(
+                        "hw-mem",
+                        MetricKind::Memory,
+                        "Memory",
+                        format!("{}%", self.stats.mem_pct),
+                        self.stats.mem_pct,
+                        rgb(0xcba6f7),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .child(self.render_ring_card(
+                        "hw-disk",
+                        MetricKind::Disk,
+                        "Disk",
+                        format!("{}%", self.stats.disk_pct),
+                        self.stats.disk_pct,
+                        rgb(0x94e2d5),
+                        cx,
+                    ))
+                    .child(self.render_ring_card(
+                        "hw-power",
+                        MetricKind::Power,
+                        "Power",
+                        power_text,
+                        power_pct,
+                        rgb(0xf9e2af),
+                        cx,
+                    )),
+            )
+            .when(self.cpu_expanded, |el| el.child(self.render_cpu_graph()))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .pt(px(2.))
+                    .text_xs()
+                    .text_color(rgba(0xffffffb3))
+                    .child(self.hover_detail_text()),
+            );
+
+        wrap_widget_animation_with_corners(
+            "hardware-widget",
+            self.close_started.is_some(),
+            self.current_height(),
+            self.flush_right,
+            body,
+        )
+    }
+}
