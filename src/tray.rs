@@ -620,10 +620,30 @@ fn trim_and_center(img: RgbaImage) -> RgbaImage {
     out
 }
 
-fn resolve_icon_path(icon_name: &str, theme_path: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_icon_path(icon_name: &str, theme_path: &str) -> Option<PathBuf> {
     if icon_name.is_empty() {
         return None;
     }
+
+    static ICON_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), Option<PathBuf>>>,
+    > = std::sync::OnceLock::new();
+    let cache = ICON_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache_key = (icon_name.to_string(), theme_path.to_string());
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return hit.clone();
+        }
+    }
+
+    let resolved = resolve_icon_path_uncached(icon_name, theme_path);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, resolved.clone());
+    }
+    resolved
+}
+
+fn resolve_icon_path_uncached(icon_name: &str, theme_path: &str) -> Option<PathBuf> {
 
     let direct = Path::new(icon_name);
     if direct.is_absolute() && direct.is_file() {
@@ -635,18 +655,57 @@ fn resolve_icon_path(icon_name: &str, theme_path: &str) -> Option<PathBuf> {
         search_dirs.push(PathBuf::from(theme_path));
     }
     if let Ok(home) = std::env::var("HOME") {
-        search_dirs.push(PathBuf::from(&home).join(".local/share/icons"));
+        let local_icons = PathBuf::from(&home).join(".local/share/icons");
+        search_dirs.push(local_icons.join("hicolor"));
+        search_dirs.push(local_icons.clone());
+        if let Ok(entries) = std::fs::read_dir(&local_icons) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some("hicolor") {
+                    search_dirs.push(p);
+                }
+            }
+        }
+        search_dirs.push(PathBuf::from(&home).join(".local/share/flatpak/exports/share/icons/hicolor"));
         search_dirs.push(PathBuf::from(&home).join(".icons"));
     }
     search_dirs.push(PathBuf::from("/usr/share/icons/hicolor"));
+    if let Ok(entries) = std::fs::read_dir("/usr/share/icons") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name != "hicolor" && name != "default" {
+                    search_dirs.push(p);
+                }
+            }
+        }
+    }
+    search_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/icons/hicolor"));
     search_dirs.push(PathBuf::from("/usr/share/icons"));
     search_dirs.push(PathBuf::from("/usr/share/pixmaps"));
 
-    let exts = ["svg", "png"];
-    let sizes = ["scalable", "24x24", "22x22", "32x32", "48x48", "16x16", ""];
-    let cats = ["status", "apps", "actions", "devices", ""];
+    let exts = ["svg", "png", "xpm"];
+    let sizes = [
+        "scalable", "48x48", "32x32", "64x64", "24x24", "22x22", "128x128", "256x256", "512x512",
+        "96x96", "16x16", "",
+    ];
+    let cats = [
+        "apps",
+        "status",
+        "actions",
+        "devices",
+        "categories",
+        "places",
+        "mimetypes",
+        "",
+    ];
 
     for dir in &search_dirs {
+        let exact_candidate = dir.join(icon_name);
+        if exact_candidate.is_file() {
+            return Some(exact_candidate);
+        }
         for ext in &exts {
             let direct_candidate = dir.join(format!("{icon_name}.{ext}"));
             if direct_candidate.is_file() {

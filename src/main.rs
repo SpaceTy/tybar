@@ -5,6 +5,7 @@ mod bluetooth;
 mod brightness;
 mod config;
 mod language;
+mod launcher;
 mod topbar;
 mod tray;
 mod ui;
@@ -223,6 +224,77 @@ pub fn build_bluetooth_window_options(
             ..Default::default()
         }
     }
+}
+
+pub fn build_launcher_window_options(cx: &App, item_count: usize) -> (WindowOptions, f32) {
+    let fillet_extra = 72.0; // left + right 36px concave corners
+    let width = px(crate::ui::launcher_window::LAUNCHER_PANEL_WIDTH + fillet_extra);
+    let max_height = cx
+        .primary_display()
+        .map(|d| (d.bounds().size.height.as_f32() - 64.0).max(200.0))
+        .unwrap_or(520.0);
+    let height_f32 = crate::ui::launcher_window::launcher_widget_height(item_count, max_height);
+    let height = px(height_f32);
+    let window_size = Size { width, height };
+    let app_id = Some("com.launcherwidget".to_string());
+
+    let options = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "launcher-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(0.), px(0.), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = if let Some(display) = display {
+            let bounds = display.bounds();
+            point(
+                bounds.origin.x + (bounds.size.width - width) / 2.0,
+                bounds.origin.y + px(36.0),
+            )
+        } else {
+            point(px(100.), px(36.0))
+        };
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    };
+
+    (options, height_f32)
 }
 
 pub fn build_language_window_options(

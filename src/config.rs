@@ -8,6 +8,7 @@ use anyhow::Result;
 #[serde(default)]
 pub struct LayoutConfig {
     pub left: Vec<String>,
+    pub center: Vec<String>,
     pub right: Vec<String>,
 }
 
@@ -15,11 +16,12 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             left: vec![
-                "appmenu".to_string(),
+                "arch".to_string(),
                 "workspaces".to_string(),
                 "language".to_string(),
                 "network".to_string(),
             ],
+            center: vec!["appmenu".to_string()],
             right: vec![
                 "updates".to_string(),
                 "audio".to_string(),
