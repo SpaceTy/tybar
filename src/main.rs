@@ -2,6 +2,7 @@ mod assets;
 mod bluetooth;
 mod config;
 mod topbar;
+mod tray;
 mod ui;
 
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ use gpui_platform::application;
 use crate::assets::Assets;
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
+use crate::tray::TrayService;
 
 const MIN_EDGE_MARGIN: f32 = 24.0;
 const RIGHT_MARGIN_RATIO: f32 = 0.10;
@@ -153,6 +155,14 @@ fn main() {
         bt_start.elapsed()
     );
 
+    let tray_service = match TrayService::new() {
+        Ok(service) => Some(Arc::new(service)),
+        Err(e) => {
+            eprintln!("Failed to initialize system tray service: {e:#}");
+            None
+        }
+    };
+
     println!("[SPEED] Starting app.run()...");
     let app_run_start = Instant::now();
 
@@ -167,6 +177,7 @@ fn main() {
         let (options, bar_width) = topbar::build_bar_options(cx);
         let open_start = Instant::now();
         let bluetooth_service_for_bar = bluetooth_service.clone();
+        let tray_service_for_bar = tray_service.clone();
         let config_for_bar = config.clone();
         let open_task = cx.open_window(options, move |_, cx| {
             cx.new(|cx| {
@@ -174,6 +185,7 @@ fn main() {
                     bar_width,
                     total_start,
                     bluetooth_service_for_bar,
+                    tray_service_for_bar,
                     config_for_bar,
                     cx,
                 )

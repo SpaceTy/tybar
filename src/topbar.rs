@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
+    div, img, layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, prelude::*, px, rgb, rgba, App, AppContext, Bounds, Context, FontWeight, MouseButton,
     MouseDownEvent, ScrollEvent, SharedString, Size, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions,
@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
+use crate::tray::{TrayItem, TrayService};
 use crate::ui::window::BluetoothWidget;
 
 const BAR_HEIGHT: f32 = 28.0;
@@ -56,6 +57,7 @@ struct BarState {
     disk_pct: u32,
     power_watts: String,
     clock: String,
+    tray_items: Vec<TrayItem>,
 }
 
 pub struct TopBar {
@@ -67,6 +69,7 @@ pub struct TopBar {
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     bluetooth_service: Arc<Mutex<BluetoothService>>,
+    tray_service: Option<Arc<TrayService>>,
     config: Config,
 }
 
@@ -75,6 +78,7 @@ impl TopBar {
         bar_width: f32,
         start: Instant,
         bluetooth_service: Arc<Mutex<BluetoothService>>,
+        tray_service: Option<Arc<TrayService>>,
         config: Config,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -90,6 +94,7 @@ impl TopBar {
             hovered: None,
             bt_window: None,
             bluetooth_service,
+            tray_service,
             config,
         };
 
@@ -132,6 +137,9 @@ impl TopBar {
                         this.state.cpu_pct = cpu_pct;
                         this.state.mem_pct = mem_pct;
                         this.prev_cpu = prev_cpu;
+                        if let Some(tray) = &this.tray_service {
+                            this.state.tray_items = tray.items();
+                        }
                         cx.notify();
                     })
                     .is_ok();
@@ -468,6 +476,105 @@ impl Render for TopBar {
             }),
         );
 
+        // Right: system tray
+        let mut tray_row = div()
+            .id("tray")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .px(px(4.));
+
+        for (idx, item) in s.tray_items.iter().enumerate() {
+            let key_left = item.key.clone();
+            let key_mid = item.key.clone();
+            let key_right = item.key.clone();
+            let hover_key = format!("tray-{}", item.key);
+            let hover_key_cb = hover_key.clone();
+            let is_hovered = self.hovered.as_deref() == Some(hover_key.as_str());
+
+            let icon_el: gpui::AnyElement = if let Some(path) = &item.icon_path {
+                img(path.clone()).w(px(16.)).h(px(16.)).into_any_element()
+            } else if let Some(pixmap) = &item.icon_pixmap {
+                img(pixmap.clone()).w(px(16.)).h(px(16.)).into_any_element()
+            } else {
+                let initial = item
+                    .title
+                    .chars()
+                    .next()
+                    .or_else(|| item.icon_name.chars().next())
+                    .unwrap_or('•')
+                    .to_string();
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xcdd6f4))
+                    .child(initial)
+                    .into_any_element()
+            };
+
+            tray_row = tray_row.child(
+                div()
+                    .id(("tray-item", idx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(11.))
+                    .cursor_pointer()
+                    .bg(if is_hovered {
+                        rgba(0xcccccc55)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered = Some(hover_key_cb.clone());
+                        } else if this.hovered.as_deref() == Some(hover_key_cb.as_str()) {
+                            this.hovered = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                            if let Some(tray) = &this.tray_service {
+                                tray.activate(
+                                    &key_left,
+                                    event.position.x.as_f32() as i32,
+                                    event.position.y.as_f32() as i32,
+                                );
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                            if let Some(tray) = &this.tray_service {
+                                tray.secondary_activate(
+                                    &key_mid,
+                                    event.position.x.as_f32() as i32,
+                                    event.position.y.as_f32() as i32,
+                                );
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                            if let Some(tray) = &this.tray_service {
+                                tray.context_menu(
+                                    &key_right,
+                                    event.position.x.as_f32() as i32,
+                                    event.position.y.as_f32() as i32,
+                                );
+                            }
+                        }),
+                    )
+                    .child(icon_el),
+            );
+        }
+
         // Right: updates (blue icon, white text — matches Waybar)
         let updates = self
             .module_pill(
@@ -685,6 +792,7 @@ impl Render for TopBar {
                     .flex_row()
                     .items_center()
                     .gap(px(2.))
+                    .child(tray_row)
                     .child(updates)
                     .child(audio)
                     .child(bluetooth)
