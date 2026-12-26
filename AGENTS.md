@@ -23,3 +23,9 @@ When building or updating dropdown/popup widgets (Bluetooth, Wi-Fi, Control, Har
    - For list widgets, fetch the initial item count before opening the window so the first frame is already the right height (see `toggle_bluetooth_widget` in [topbar.rs](src/topbar.rs)).
    - Use fixed `.h(px(ROW_HEIGHT))` on rows instead of vertical padding so rendered height matches the formula exactly.
    - Keep `h_full()` on the root panel and animate the panel + concave corner fillets together via `wrap_widget_animation_with_corners`.
+
+## Use real sizes, never estimate
+
+When sizing popup windows or UI elements, do not estimate dimensions with heuristics like `chars * px_per_char`. Measure real sizes from GPUI:
+- For text widths, pass `&Window` and use `window.text_system().shape_line(...)` with the actual font size and weight (see `measure_text_width`, `bluetooth_widget_width`, and `wifi_widget_width` in [main.rs](src/main.rs)).
+- For chrome (padding, gaps, icons, controls), derive totals from the actual layout constants used in rendering.
