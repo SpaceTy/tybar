@@ -1,0 +1,1014 @@
+use super::popup::{
+    build_popup_window_options, right_aligned_placement, PopupCorners, PopupHorizontal,
+    PopupLifecycle, PopupWindowSpec,
+};
+use crate::config::QuickfilesConfig;
+use gpui::{prelude::*, *};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
+
+const PAD: f32 = 12.;
+const HEADER: f32 = 34.;
+const GAP: f32 = 8.;
+const ROW: f32 = 30.;
+const PLACE_GAP: f32 = 4.;
+const RECENT_ROW: f32 = 42.;
+const GROUP_HEADER: f32 = 22.;
+const ROWS: usize = 6;
+const FONT: f32 = 13.;
+const SUB_FONT: f32 = 11.;
+
+fn relative_time(date: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(date).map(|d| d.as_secs()).unwrap_or(0);
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else if secs < 604_800 {
+        format!("{}d ago", secs / 86_400)
+    } else if secs < 2_592_000 {
+        format!("{}w ago", secs / 604_800)
+    } else {
+        format!("{}mo ago", secs / 2_592_000)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DateRange {
+    ThisHour,
+    ThisDay,
+    ThisWeek,
+    Earlier,
+}
+
+impl DateRange {
+    fn from_time(date: SystemTime, now: SystemTime) -> Self {
+        let secs = now.duration_since(date).map(|d| d.as_secs()).unwrap_or(0);
+        if secs < 3600 {
+            Self::ThisHour
+        } else if secs < 86_400 {
+            Self::ThisDay
+        } else if secs < 604_800 {
+            Self::ThisWeek
+        } else {
+            Self::Earlier
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ThisHour => "This hour",
+            Self::ThisDay => "This day",
+            Self::ThisWeek => "This week",
+            Self::Earlier => "Earlier",
+        }
+    }
+}
+
+fn file_icon_name(path: &Path, folder: bool) -> &'static str {
+    if folder {
+        return "folder";
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif") => {
+            "image-x-generic"
+        }
+        Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "flv" | "wmv") => "video-x-generic",
+        Some("mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus") => "audio-x-generic",
+        Some("zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst") => "package-x-generic",
+        Some("pdf") => "application-pdf",
+        Some("doc" | "docx" | "odt" | "rtf") => "x-office-document",
+        Some("txt" | "md" | "tex") => "text-x-generic",
+        Some("xls" | "xlsx" | "ods" | "csv") => "x-office-spreadsheet",
+        Some("ppt" | "pptx" | "odp") => "x-office-presentation",
+        Some(
+            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go" | "java"
+            | "sh" | "toml" | "yaml" | "yml" | "json" | "html" | "css" | "sql" | "lua" | "zig",
+        ) => "text-x-script",
+        Some("appimage" | "deb" | "rpm" | "pkg" | "iso" | "bin") => "application-x-executable",
+        _ => "text-x-generic",
+    }
+}
+
+fn resolve_file_icon(path: &Path, folder: bool) -> Option<PathBuf> {
+    let name = file_icon_name(path, folder);
+    crate::tray::resolve_icon_path(name, "").or_else(|| {
+        if folder {
+            None
+        } else {
+            crate::tray::resolve_icon_path("text-x-generic", "")
+        }
+    })
+}
+
+fn file_icon(path: &Path, folder: bool) -> (&'static str, u32) {
+    if folder {
+        return ("📁", 0x89b4fa);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif") => {
+            ("🖼", 0x94e2d5)
+        }
+        Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "flv" | "wmv") => ("🎬", 0xf38ba8),
+        Some("mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus") => ("🎵", 0xcba6f7),
+        Some("zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst") => ("📦", 0xfab387),
+        Some("pdf") => ("📕", 0xf38ba8),
+        Some("doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "tex") => ("📝", 0x89dceb),
+        Some("xls" | "xlsx" | "ods" | "csv") => ("📊", 0xa6e3a1),
+        Some("ppt" | "pptx" | "odp") => ("📽", 0xf9e2af),
+        Some(
+            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go" | "java"
+            | "sh" | "toml" | "yaml" | "yml" | "json" | "html" | "css" | "sql" | "lua" | "zig",
+        ) => ("💻", 0xf9e2af),
+        Some("appimage" | "deb" | "rpm" | "pkg" | "iso" | "bin") => ("⚙", 0xbac2de),
+        _ => ("📄", 0xa6adc8),
+    }
+}
+
+fn expand(path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), std::env::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path.to_owned(),
+    }
+}
+fn label(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or(p.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+fn delete_word(s: &mut String) {
+    while s.ends_with('/') || s.ends_with(char::is_whitespace) {
+        s.pop();
+    }
+    while let Some(ch) = s.chars().next_back() {
+        if ch == '/' || ch.is_whitespace() {
+            break;
+        }
+        s.pop();
+    }
+}
+
+fn directory(p: &Path) -> String {
+    format!("{}/", p.display().to_string().trim_end_matches('/'))
+}
+
+fn fuzzy_score(name: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let name_chars: Vec<char> = name.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    let mut qi = 0;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+
+    for (ni, &nc) in name_chars.iter().enumerate() {
+        if qi == query_chars.len() {
+            break;
+        }
+        let qc = query_chars[qi];
+        if nc.to_ascii_lowercase() == qc.to_ascii_lowercase() {
+            score += 10;
+            if nc == qc {
+                score += 2;
+            }
+            if ni == 0 {
+                score += 15;
+            } else if matches!(name_chars[ni - 1], '/' | '_' | '-' | '.' | ' ') {
+                score += 12;
+            }
+            if ni > 0 && prev_match == Some(ni - 1) {
+                score += 14;
+            }
+            prev_match = Some(ni);
+            qi += 1;
+        }
+    }
+
+    if qi == query_chars.len() {
+        // Prefer shorter names when scores tie.
+        Some(score - name_chars.len() as i32)
+    } else {
+        None
+    }
+}
+
+struct DraggedFile {
+    path: PathBuf,
+    folder: bool,
+    name: String,
+    icon: &'static str,
+    icon_path: Option<PathBuf>,
+}
+
+impl Render for DraggedFile {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let icon_el = if let Some(path) = self.icon_path.clone() {
+            img(path).w(px(16.)).h(px(16.)).flex_none().into_any_element()
+        } else {
+            div().child(self.icon).into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded_md()
+            .bg(rgb(0x1e1e26))
+            .border_1()
+            .border_color(rgb(0x45475a))
+            .text_color(rgb(0xffffff))
+            .text_size(px(FONT))
+            .child(icon_el)
+            .child(self.name.clone())
+    }
+}
+
+struct Entry {
+    path: PathBuf,
+    folder: bool,
+    date: SystemTime,
+    score: i32,
+}
+fn scan(query: &str, browse: bool) -> std::io::Result<Vec<Entry>> {
+    let (parent, prefix) = query.rsplit_once('/').unwrap_or(("~", query));
+    let dir = if parent.is_empty() {
+        PathBuf::from("/")
+    } else {
+        expand(Path::new(parent))
+    };
+    let mut entries = vec![];
+    for item in std::fs::read_dir(dir)?.flatten() {
+        let path = item.path();
+        let name = label(&path);
+        if name.starts_with('.') && !prefix.starts_with('.') {
+            continue;
+        }
+        let Some(score) = (if browse {
+            fuzzy_score(&name, prefix)
+        } else {
+            Some(0)
+        }) else {
+            continue;
+        };
+        let Ok(meta) = path.metadata() else { continue };
+        if !browse && (meta.is_dir() || name.ends_with(".part") || name.ends_with(".crdownload")) {
+            continue;
+        }
+        entries.push(Entry {
+            path,
+            folder: meta.is_dir(),
+            date: meta
+                .created()
+                .or_else(|_| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+            score,
+        });
+    }
+    if browse {
+        if prefix.is_empty() {
+            entries.sort_by_cached_key(|e| (!e.folder, label(&e.path).to_lowercase()));
+        } else {
+            entries.sort_by_cached_key(|e| {
+                (
+                    std::cmp::Reverse(e.score),
+                    !e.folder,
+                    label(&e.path).to_lowercase(),
+                )
+            });
+        }
+    } else {
+        entries.sort_by_key(|e| std::cmp::Reverse(e.date));
+        entries.truncate(ROWS)
+    }
+    Ok(entries)
+}
+
+pub struct Listing {
+    places: Vec<(String, PathBuf, Option<PathBuf>)>,
+    query: String,
+    browse: bool,
+    entries: Vec<Entry>,
+    message: String,
+    sidebar: f32,
+}
+impl Listing {
+    pub fn initial(config: QuickfilesConfig, browse: bool) -> Self {
+        let query = directory(&expand(&config.downloads));
+        let places = config
+            .places
+            .into_iter()
+            .map(|place| {
+                let p = place.path();
+                let title = if let Some(custom) = place.name() {
+                    custom.to_string()
+                } else if p == Path::new("~") {
+                    "Home".into()
+                } else {
+                    label(p)
+                };
+                let icon_path = place
+                    .icon()
+                    .and_then(|name| crate::tray::resolve_icon_path(name, ""));
+                (title, expand(p), icon_path)
+            })
+            .collect();
+        let mut list = Self {
+            places,
+            query,
+            browse,
+            entries: vec![],
+            message: String::new(),
+            sidebar: 0.,
+        };
+        list.set(scan(&list.query, browse));
+        list
+    }
+    fn set(&mut self, result: std::io::Result<Vec<Entry>>) {
+        self.message = match result {
+            Ok(rows) => {
+                self.entries = rows;
+                if self.browse {
+                    ""
+                } else {
+                    "No downloads"
+                }
+                .into()
+            }
+            Err(e) => {
+                self.entries.clear();
+                e.to_string()
+            }
+        };
+    }
+    fn group_header_count(&self) -> usize {
+        if self.browse || self.entries.is_empty() {
+            return 0;
+        }
+        let now = SystemTime::now();
+        let mut last = None;
+        let mut count = 0;
+        for e in &self.entries {
+            let group = DateRange::from_time(e.date, now);
+            if last != Some(group) {
+                count += 1;
+                last = Some(group);
+            }
+        }
+        count
+    }
+    fn height(&self) -> f32 {
+        if self.browse {
+            let places_h = if self.places.is_empty() {
+                0.
+            } else {
+                ROW * self.places.len() as f32
+                    + PLACE_GAP * self.places.len().saturating_sub(1) as f32
+            };
+            let content_h = places_h.max(ROW * ROWS as f32);
+            PAD * 2. + HEADER + GAP + content_h
+        } else {
+            let rows = self.entries.len().max(1);
+            let groups = self.group_header_count();
+            let row_h = if self.entries.is_empty() {
+                ROW
+            } else {
+                RECENT_ROW
+            };
+            PAD * 2. + row_h * rows as f32 + GROUP_HEADER * groups as f32
+        }
+    }
+    pub fn portal_options(
+        &mut self,
+        distance: f32,
+        cx: &App,
+    ) -> (WindowOptions, PopupCorners) {
+        self.sidebar = if self.browse && !self.places.is_empty() {
+            110.
+        } else {
+            0.
+        };
+        let width = (super::launcher_window::LAUNCHER_PANEL_WIDTH * 2. / 3.).ceil();
+        let (margin, corners) = right_aligned_placement(distance, width);
+        (
+            build_popup_window_options(
+                cx,
+                PopupWindowSpec {
+                    namespace: "quickfiles-widget",
+                    app_id: "com.tybar.quickfiles",
+                    content_width: width,
+                    height: self.height(),
+                    corners,
+                    horizontal: PopupHorizontal::Right { margin },
+                    layer: gpui::layer_shell::Layer::Top,
+                    is_resizable: false,
+                },
+            ),
+            corners,
+        )
+    }
+    pub fn options(
+        &mut self,
+        distance: f32,
+        window: &Window,
+        cx: &App,
+    ) -> (WindowOptions, PopupCorners) {
+        let measure =
+            |s: &str| crate::measure_text_width(s, FONT, FontWeight::NORMAL, window).ceil();
+        let measure_sub =
+            |s: &str| crate::measure_text_width(s, SUB_FONT, FontWeight::NORMAL, window).ceil();
+        self.sidebar = if self.browse && !self.places.is_empty() {
+            self.places
+                .iter()
+                .map(|(s, _, icon)| measure(s) + if icon.is_some() { 22. } else { 0. } + 18.)
+                .fold(0., f32::max)
+                .min(150.)
+        } else {
+            0.
+        };
+        let min_width = if self.browse {
+            (super::launcher_window::LAUNCHER_PANEL_WIDTH * 2. / 3.).ceil()
+        } else {
+            measure(&self.message) + 2. * PAD + 16.
+        };
+        let now = SystemTime::now();
+        let width = self
+            .entries
+            .iter()
+            .take(ROWS)
+            .map(|e| {
+                let name_w = measure(&label(&e.path));
+                let text_w = if self.browse {
+                    name_w
+                } else {
+                    name_w.max(measure_sub(&relative_time(e.date, now)))
+                };
+                // icon (18) + gap (8) + row horizontal padding (16) + panel padding (2 * PAD)
+                let sidebar_w = if self.sidebar > 0. {
+                    self.sidebar + GAP
+                } else {
+                    0.
+                };
+                text_w + sidebar_w + 18. + 8. + 16. + 2. * PAD
+            })
+            .fold(min_width, f32::max)
+            .min(420.);
+        let (margin, corners) = right_aligned_placement(distance, width);
+        (
+            build_popup_window_options(
+                cx,
+                PopupWindowSpec {
+                    namespace: "quickfiles-widget",
+                    app_id: "com.tybar.quickfiles",
+                    content_width: width,
+                    height: self.height(),
+                    corners,
+                    horizontal: PopupHorizontal::Right { margin },
+                    layer: gpui::layer_shell::Layer::Top,
+                    is_resizable: false,
+                },
+            ),
+            corners,
+        )
+    }
+}
+
+pub struct Quickfiles {
+    pub browse: bool,
+    list: Listing,
+    selected: usize,
+    selected_place: usize,
+    focus: FocusHandle,
+    popup: PopupLifecycle,
+    _activation: Subscription,
+    read: Option<Task<()>>,
+    scroll: ScrollHandle,
+    cursor_visible: bool,
+    last_typed: Instant,
+    pick_tx: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
+}
+impl Drop for Quickfiles {
+    fn drop(&mut self) {
+        if let Some(tx) = self.pick_tx.take() {
+            let _ = tx.send(None);
+        }
+    }
+}
+impl Quickfiles {
+    pub fn new(
+        list: Listing,
+        corners: PopupCorners,
+        pick_tx: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let this = Self {
+            browse: list.browse,
+            list,
+            selected: 0,
+            selected_place: 0,
+            focus,
+            popup: PopupLifecycle::new(window, corners),
+            _activation: PopupLifecycle::observe_activation(window, cx, |w| &mut w.popup),
+            read: None,
+            scroll: ScrollHandle::new(),
+            cursor_visible: true,
+            last_typed: Instant::now(),
+            pick_tx,
+        };
+        if this.browse {
+            cx.spawn_in(window, async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let keep_going = this
+                    .update_in(cx, |this, _, cx| {
+                        if this.popup.is_closing() {
+                            return false;
+                        }
+                        let next_visible =
+                            if this.last_typed.elapsed() >= Duration::from_millis(500) {
+                                !this.cursor_visible
+                            } else {
+                                true
+                            };
+                        if next_visible != this.cursor_visible {
+                            this.cursor_visible = next_visible;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            })
+            .detach();
+        }
+        this
+    }
+    pub fn start_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.popup.start_close(w, cx);
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.selected = 0;
+        self.last_typed = Instant::now();
+        self.cursor_visible = true;
+        self.scroll = ScrollHandle::new();
+        self.list.entries.clear();
+        self.list.message.clear();
+        let query = self.list.query.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { scan(&query, true) });
+        self.read = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.list.set(result);
+                cx.notify()
+            });
+        }));
+        cx.notify();
+    }
+    fn choose(
+        &mut self,
+        i: usize,
+        complete: bool,
+        use_default_app: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(e) = self.list.entries.get(i) else {
+            return;
+        };
+        if complete || (e.folder && !use_default_app) {
+            self.list.query = if e.folder {
+                directory(&e.path)
+            } else {
+                e.path.display().to_string()
+            };
+            self.refresh(cx);
+        } else if e.folder {
+            let path = e.path.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = std::process::Command::new("xdg-open").arg(path).status();
+                })
+                .detach();
+            self.start_close(w, cx);
+        } else {
+            let path = e.path.clone();
+            if let Some(tx) = self.pick_tx.take() {
+                let _ = tx.send(Some(path));
+            } else {
+                let cmd = if use_default_app { "xdg-open" } else { "nemo" };
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = std::process::Command::new(cmd).arg(path).status();
+                    })
+                    .detach();
+            }
+            self.start_close(w, cx);
+        }
+    }
+    fn key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let k = &event.keystroke;
+        match k.key.as_str() {
+            "escape" => return self.start_close(w, cx),
+            "enter" => return self.choose(self.selected, false, k.modifiers.control, w, cx),
+            "delete" if !k.modifiers.control => {
+                if self.selected < self.list.entries.len() {
+                    let entry = self.list.entries.remove(self.selected);
+                    if self.selected >= self.list.entries.len() && self.selected > 0 {
+                        self.selected -= 1;
+                    }
+                    let path = entry.path;
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = std::process::Command::new("gio")
+                                .arg("trash")
+                                .arg(path)
+                                .status();
+                        })
+                        .detach();
+                    cx.notify();
+                }
+                return;
+            }
+            "k" if k.modifiers.control && k.modifiers.shift && self.browse => {
+                if !self.list.places.is_empty() {
+                    self.selected_place = self.selected_place.saturating_sub(1);
+                    self.list.query = directory(&self.list.places[self.selected_place].1);
+                    self.refresh(cx);
+                }
+                return;
+            }
+            "j" if k.modifiers.control && k.modifiers.shift && self.browse => {
+                if !self.list.places.is_empty() {
+                    let max = self.list.places.len().saturating_sub(1);
+                    self.selected_place = (self.selected_place + 1).min(max);
+                    self.list.query = directory(&self.list.places[self.selected_place].1);
+                    self.refresh(cx);
+                }
+                return;
+            }
+            "up" | "down" => {
+                let max = self.list.entries.len().saturating_sub(1);
+                self.selected = if k.key == "up" {
+                    self.selected.saturating_sub(1)
+                } else {
+                    (self.selected + 1).min(max)
+                };
+                self.scroll.scroll_to_item(self.selected);
+                cx.notify();
+                return;
+            }
+            "k" if k.modifiers.control => {
+                self.selected = self.selected.saturating_sub(1);
+                self.scroll.scroll_to_item(self.selected);
+                cx.notify();
+                return;
+            }
+            "j" if k.modifiers.control => {
+                let max = self.list.entries.len().saturating_sub(1);
+                self.selected = (self.selected + 1).min(max);
+                self.scroll.scroll_to_item(self.selected);
+                cx.notify();
+                return;
+            }
+            _ if !self.browse => return,
+            "tab" => return self.choose(self.selected, true, false, w, cx),
+            "backspace" | "delete" if k.modifiers.control => {
+                delete_word(&mut self.list.query);
+            }
+            "backspace" => {
+                self.list.query.pop();
+            }
+            "l" if k.modifiers.control => self.list.query.clear(),
+            "v" if k.modifiers.control => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.list.query.push_str(text.trim())
+                }
+            }
+            "space" => self.list.query.push(' '),
+            _ if !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform => {
+                if let Some(ch) = &k.key_char {
+                    self.list.query.push_str(ch)
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.refresh(cx);
+    }
+}
+fn row() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(ROW))
+        .flex_none()
+        .px(px(8.))
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|d| d.bg(rgb(0x303039)))
+}
+impl Render for Quickfiles {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let l = &self.list;
+        let mut places = div()
+            .id("places")
+            .w(px(l.sidebar))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(PLACE_GAP));
+        for (i, (title, path, icon_path)) in l.places.iter().enumerate() {
+            let q = directory(path);
+            let open_path = path.clone();
+            let active = l.query == q;
+            places = places.child(
+                row()
+                    .id(i)
+                    .gap(px(6.))
+                    .border_1()
+                    .border_color(if active {
+                        rgb(0x89b4fa)
+                    } else {
+                        rgb(0x313244)
+                    })
+                    .when(active, |d| d.bg(rgb(0x202735)))
+                    .text_color(rgb(0x89b4fa))
+                    .when_some(icon_path.clone(), |el, p| {
+                        el.child(img(p).w(px(16.)).h(px(16.)).flex_none())
+                    })
+                    .child(div().truncate().child(title.clone()))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.selected_place = i;
+                        s.list.query = q.clone();
+                        s.refresh(cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, _, w, cx| {
+                            let path = open_path.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ =
+                                        std::process::Command::new("xdg-open").arg(path).status();
+                                })
+                                .detach();
+                            s.start_close(w, cx);
+                        }),
+                    ),
+            );
+        }
+        let mut files = div()
+            .id("files")
+            .flex_1()
+            .min_w_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
+        if l.entries.is_empty() {
+            files = files.child(div().p_2().child(l.message.clone()))
+        }
+        let now = SystemTime::now();
+        let mut last_group: Option<DateRange> = None;
+        for (i, e) in l.entries.iter().enumerate() {
+            if !self.browse {
+                let group = DateRange::from_time(e.date, now);
+                if last_group != Some(group) {
+                    last_group = Some(group);
+                    files = files.child(
+                        div()
+                            .h(px(GROUP_HEADER))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .px(px(8.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x888894))
+                            .child(group.label()),
+                    );
+                }
+            }
+            let (icon, icon_color) = file_icon(&e.path, e.folder);
+            let icon_path = resolve_file_icon(&e.path, e.folder);
+            let icon_el = if let Some(path) = icon_path.clone() {
+                img(path).w(px(16.)).h(px(16.)).flex_none().into_any_element()
+            } else {
+                div()
+                    .w(px(18.))
+                    .flex()
+                    .justify_center()
+                    .flex_none()
+                    .text_color(rgb(icon_color))
+                    .child(icon)
+                    .into_any_element()
+            };
+            let text = if self.browse {
+                div().flex_1().min_w_0().truncate().child(label(&e.path))
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(label(&e.path)))
+                    .child(
+                        div()
+                            .text_size(px(SUB_FONT))
+                            .text_color(rgb(0x888894))
+                            .child(relative_time(e.date, now)),
+                    )
+            };
+            let drag_file = DraggedFile {
+                path: e.path.clone(),
+                folder: e.folder,
+                name: label(&e.path),
+                icon,
+                icon_path,
+            };
+            files = files.child(
+                row()
+                    .id(("entry", i))
+                    .when(!self.browse, |d| d.h(px(RECENT_ROW)))
+                    .gap(px(8.))
+                    .when(i == self.selected, |d| d.bg(rgb(0x202735)))
+                    .child(icon_el)
+                    .child(text)
+                    .on_click(
+                        cx.listener(move |s, event: &ClickEvent, w, cx| {
+                            s.choose(i, false, event.modifiers().control, w, cx)
+                        }),
+                    )
+                    .on_drag(drag_file, |drag, _, _, cx| {
+                        cx.new(|_| DraggedFile {
+                            path: drag.path.clone(),
+                            folder: drag.folder,
+                            name: drag.name.clone(),
+                            icon: drag.icon,
+                            icon_path: drag.icon_path.clone(),
+                        })
+                    })
+                    .external_drag_payload(|drag: &DraggedFile, _, _| {
+                        Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                            drag.path.clone(),
+                            drag.folder,
+                        )])))
+                    }),
+            );
+        }
+        let header = div()
+            .id("path-bar")
+            .flex()
+            .items_center()
+            .h(px(HEADER))
+            .px(px(10.))
+            .rounded_lg()
+            .bg(rgb(0x1b1b20))
+            .overflow_hidden()
+            .gap(px(GAP))
+            .cursor_text()
+            .on_click(cx.listener(|s, _, w, cx| {
+                w.focus(&s.focus, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .justify_center()
+                    .child(div().truncate().child(if self.browse {
+                        l.query.clone()
+                    } else {
+                        String::new()
+                    }))
+                    .when(self.browse, |el| {
+                        el.child(
+                            div()
+                                .w(px(1.))
+                                .h(px(15.))
+                                .flex_none()
+                                .when(self.cursor_visible, |c| c.bg(rgb(0xffffff))),
+                        )
+                    }),
+            );
+        let panel = self.popup.corners.apply_bottom_rounding(
+            div()
+                .id("quickfiles")
+                .track_focus(&self.focus)
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .p(px(PAD))
+                .gap(px(GAP))
+                .bg(rgb(0))
+                .text_color(rgb(0xffffff))
+                .text_size(px(FONT))
+                .on_key_down(cx.listener(Self::key)),
+        );
+        let body = PopupLifecycle::attach_swipe_handlers(panel, cx, |s| &mut s.popup)
+            .when(self.browse, |d| d.child(header))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(GAP))
+                    .flex_1()
+                    .min_h_0()
+                    .when(l.sidebar > 0., |d| d.child(places))
+                    .child(files),
+            );
+        self.popup.wrap_panel("quickfiles-widget", l.height(), body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{directory, file_icon, label, relative_time, scan, DateRange};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+    #[test]
+    fn completion_and_recent_files() {
+        let dir = std::env::temp_dir().join(format!("tybar-quickfiles-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("Example")).unwrap();
+        for name in [
+            "Extra",
+            "other",
+            ".hidden",
+            "pending.part",
+            "pending.crdownload",
+        ] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        let query = directory(&dir);
+        let matches = scan(&format!("{query}Ex"), true).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(label(&matches[0].path), "Extra");
+        assert!(matches[1].folder);
+        let recent = scan(&query, false).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(recent[0].date >= recent[1].date);
+        assert_eq!(scan(&format!("{query}."), true).unwrap().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn date_ranges_and_icons() {
+        let now = SystemTime::now();
+        assert_eq!(
+            DateRange::from_time(now - Duration::from_secs(600), now),
+            DateRange::ThisHour
+        );
+        assert_eq!(
+            DateRange::from_time(now - Duration::from_secs(7200), now),
+            DateRange::ThisDay
+        );
+        assert_eq!(
+            DateRange::from_time(now - Duration::from_secs(3 * 86_400), now),
+            DateRange::ThisWeek
+        );
+        assert_eq!(
+            DateRange::from_time(now - Duration::from_secs(10 * 86_400), now),
+            DateRange::Earlier
+        );
+        assert_eq!(file_icon(Path::new("dir"), true).0, "📁");
+        assert_eq!(file_icon(Path::new("photo.png"), false).0, "🖼");
+        assert_eq!(file_icon(Path::new("clip.mp4"), false).0, "🎬");
+        assert_eq!(file_icon(Path::new("track.mp3"), false).0, "🎵");
+        assert_eq!(file_icon(Path::new("archive.zip"), false).0, "📦");
+        assert_eq!(file_icon(Path::new("doc.pdf"), false).0, "📕");
+        assert_eq!(file_icon(Path::new("main.rs"), false).0, "💻");
+        assert_eq!(file_icon(Path::new("unknown.xyz"), false).0, "📄");
+        assert_eq!(relative_time(now - Duration::from_secs(10), now), "just now");
+        assert_eq!(relative_time(now - Duration::from_secs(300), now), "5m ago");
+        assert_eq!(relative_time(now - Duration::from_secs(7200), now), "2h ago");
+        assert_eq!(
+            relative_time(now - Duration::from_secs(3 * 86_400), now),
+            "3d ago"
+        );
+    }
+}

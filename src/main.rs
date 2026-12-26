@@ -6,6 +6,7 @@ mod brightness;
 mod config;
 mod language;
 mod launcher;
+mod portal;
 mod sysmon;
 mod topbar;
 mod tray;

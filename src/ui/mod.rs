@@ -1,3 +1,4 @@
+pub mod quickfiles;
 pub mod battery_window;
 pub mod device_row;
 pub mod hardware_window;

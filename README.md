@@ -26,3 +26,17 @@ cargo run
 - `bluetooth.rs` - Bluetooth device communication
 - `config.rs` - Configuration management
 - `vendor/` - Patched GPUI crates for compatibility with the stable Rust toolchain
+
+## Quickfiles
+
+Add `"quickfiles"` to `layout.right` in `~/.config/tybar/config.toml` and restart Tybar.
+Left-click the folder icon for the six newest downloads. Right-click to browse
+folders. Click a saved place or type a path to filter the list. Use ↑ and ↓ to
+select, Tab to complete, Enter to open, Ctrl+L to clear, and Escape to dismiss.
+Files open in their default application.
+
+```toml
+[quickfiles]
+downloads = "~/Downloads"
+places = ["~", "~/Downloads", "~/Documents", "~/Pictures", "~/Music"]
+```

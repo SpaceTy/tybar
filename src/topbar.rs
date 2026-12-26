@@ -1,3 +1,4 @@
+use crate::ui::quickfiles::{Quickfiles, Listing};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -51,6 +52,7 @@ enum PopupKind {
     Bluetooth,
     Hardware,
     Clock,
+    Quickfiles,
     Updates,
     Audio,
     Battery,
@@ -58,13 +60,14 @@ enum PopupKind {
 }
 
 impl PopupKind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::AppMenu,
         Self::Language,
         Self::Network,
         Self::Bluetooth,
         Self::Hardware,
         Self::Clock,
+        Self::Quickfiles,
         Self::Updates,
         Self::Audio,
         Self::Battery,
@@ -79,6 +82,7 @@ impl PopupKind {
             Self::Bluetooth => "bluetooth",
             Self::Hardware => "hardware",
             Self::Clock => "clock",
+            Self::Quickfiles => "quickfiles",
             Self::Updates => "updates",
             Self::Audio => "audio",
             Self::Battery => "battery",
@@ -170,6 +174,7 @@ pub struct TopBar {
     keyboard_layout_idx: usize,
     power_window: Option<WindowHandle<PowerWidget>>,
     sound_window: Option<WindowHandle<SoundWidget>>,
+    quickfiles_window: Option<WindowHandle<Quickfiles>>,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
     updates_state: Arc<Mutex<UpdatesState>>,
     hw_window: Option<WindowHandle<HardwareWidget>>,
@@ -229,6 +234,7 @@ impl TopBar {
             keyboard_layout_idx: 0,
             power_window: None,
             sound_window: None,
+            quickfiles_window: None,
             updates_window: None,
             updates_state: Arc::new(Mutex::new(UpdatesState::default())),
             hw_window: None,
@@ -544,6 +550,45 @@ impl TopBar {
                         .is_ok();
                     if !ok {
                         break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // XDG Desktop Portal FileChooser backend (routes Browse Files to Quickfiles)
+        {
+            let mut portal_rx = crate::portal::spawn_file_chooser_portal();
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while let Some(req) = portal_rx.next().await {
+                    let config = match this.update(cx, |this, _| this.config.quickfiles.clone()) {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                    let mut listing = cx
+                        .background_executor()
+                        .spawn(async move { Listing::initial(config, true) })
+                        .await;
+                    let open = this.update(cx, |this, cx| {
+                        if let Some(handle) = this.quickfiles_window.take() {
+                            let _ = handle.update(cx, |w, window, cx| w.start_close(window, cx));
+                        }
+                        let right_distance = this
+                            .positions
+                            .get("quickfiles")
+                            .map(|p| p.right_distance)
+                            .unwrap_or(120.0);
+                        let (options, corners) = listing.portal_options(right_distance, cx);
+                        let pick_tx = Some(req.tx);
+                        cx.open_window(options, move |window, cx| {
+                            cx.new(|cx| Quickfiles::new(listing, corners, pick_tx, window, cx))
+                        })
+                    });
+                    if let Ok(task) = open {
+                        if let Ok(handle) = task.await {
+                            let _ = this.update(cx, |this, _| this.quickfiles_window = Some(handle));
+                        }
                     }
                 }
             })
@@ -910,6 +955,14 @@ impl TopBar {
                     self.time_window = None;
                 }
             }
+            PopupKind::Quickfiles => {
+                if let Some(h) = &self.quickfiles_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.quickfiles_window = None;
+                }
+            }
             PopupKind::Updates => {
                 if let Some(h) = &self.updates_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
@@ -986,6 +1039,11 @@ impl TopBar {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
+            PopupKind::Quickfiles => {
+                if let Some(h) = self.quickfiles_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
             PopupKind::Updates => {
                 if let Some(h) = self.updates_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
@@ -1036,6 +1094,7 @@ impl TopBar {
             PopupKind::Bluetooth => self.toggle_bluetooth_widget(synth_event, window, cx),
             PopupKind::Hardware => self.toggle_hardware_widget(synth_event, cx),
             PopupKind::Clock => self.toggle_time_widget(synth_event, cx),
+            PopupKind::Quickfiles => self.toggle_quickfiles(synth_event, false, window, cx),
             PopupKind::Updates => self.toggle_updates_widget(synth_event, cx),
             PopupKind::Battery => self.toggle_battery_widget(synth_event, window, cx),
             PopupKind::Exit => self.toggle_power_widget(synth_event, cx),
@@ -1516,6 +1575,38 @@ impl TopBar {
             }
         })
         .detach();
+    }
+
+    fn toggle_quickfiles(&mut self, event: &MouseDownEvent, browse: bool, window: &Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.quickfiles_window.take() {
+            if handle.update(cx, |w, window, cx| {
+                w.start_close(window, cx);
+                w.browse == browse
+            }).unwrap_or(false) {
+                return;
+            }
+        }
+        let pos = self.record_position("quickfiles", event, cx);
+        let config = self.config.quickfiles.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut listing = cx.background_executor().spawn(async move {
+                Listing::initial(config, browse)
+            }).await;
+            let open = this.update_in(cx, |this, window, cx| {
+                if this.quickfiles_window.is_some() {
+                    return None;
+                }
+                let (options, corners) = listing.options(pos.right_distance, window, cx);
+                Some(cx.open_window(options, move |window, cx| {
+                    cx.new(|cx| Quickfiles::new(listing, corners, None, window, cx))
+                }))
+            });
+            if let Ok(Some(open)) = open {
+                if let Ok(handle) = open.await {
+                    let _ = this.update(cx, |this, _| this.quickfiles_window = Some(handle));
+                }
+            }
+        }).detach();
     }
 
     fn toggle_updates_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -2491,6 +2582,14 @@ impl Render for TopBar {
         elements.insert("language", lang.into_any_element());
         elements.insert("network", network.into_any_element());
         elements.insert("tray", tray_row.into_any_element());
+        let quickfiles = self.module_pill("quickfiles", Some(("icons/quickfiles.svg", 0x89b4fa)), "", 14., cx)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event, window, cx| {
+                this.toggle_quickfiles(event, false, window, cx);
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, event, window, cx| {
+                this.toggle_quickfiles(event, true, window, cx);
+            }));
+        elements.insert("quickfiles", quickfiles.into_any_element());
         elements.insert("updates", updates.into_any_element());
         elements.insert("audio", audio.into_any_element());
         elements.insert("bluetooth", bluetooth.into_any_element());

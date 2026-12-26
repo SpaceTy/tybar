@@ -23,6 +23,7 @@ impl Default for LayoutConfig {
             ],
             center: vec!["appmenu".to_string()],
             right: vec![
+                "quickfiles".to_string(),
                 "updates".to_string(),
                 "audio".to_string(),
                 "bluetooth".to_string(),
@@ -37,8 +38,63 @@ impl Default for LayoutConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum QuickfilePlace {
+    Path(PathBuf),
+    Detailed {
+        path: PathBuf,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
+impl QuickfilePlace {
+    pub fn path(&self) -> &PathBuf {
+        match self {
+            Self::Path(p) | Self::Detailed { path: p, .. } => p,
+        }
+    }
+
+    pub fn icon(&self) -> Option<&str> {
+        match self {
+            Self::Path(_) => None,
+            Self::Detailed { icon, .. } => icon.as_deref(),
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Path(_) => None,
+            Self::Detailed { name, .. } => name.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct QuickfilesConfig {
+    pub downloads: PathBuf,
+    pub places: Vec<QuickfilePlace>,
+}
+
+impl Default for QuickfilesConfig {
+    fn default() -> Self {
+        Self {
+            downloads: "~/Downloads".into(),
+            places: ["~", "~/Downloads", "~/Documents", "~/Pictures"]
+                .into_iter()
+                .map(|p| QuickfilePlace::Path(PathBuf::from(p)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
+    pub quickfiles: QuickfilesConfig,
     pub auto_hide_delay: u64,
     pub refresh_interval: u64,
     pub show_battery_levels: bool,
@@ -56,6 +112,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            quickfiles: QuickfilesConfig::default(),
             auto_hide_delay: 100,
             refresh_interval: 5000,
             show_battery_levels: true,
