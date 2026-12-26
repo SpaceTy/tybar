@@ -191,8 +191,9 @@ impl SoundWidget {
     }
 
     fn slider_x_bounds() -> (f32, f32) {
-        let left = SOUND_PADDING + ROW_PADDING_X + ICON_BUTTON_SIZE + ROW_GAP;
-        let right = SOUND_WIDGET_WIDTH - SOUND_PADDING - ROW_PADDING_X;
+        const LEFT_CORNER_WIDTH: f32 = 36.0;
+        let left = LEFT_CORNER_WIDTH + SOUND_PADDING + ROW_PADDING_X + ICON_BUTTON_SIZE + ROW_GAP;
+        let right = LEFT_CORNER_WIDTH + SOUND_WIDGET_WIDTH - SOUND_PADDING - ROW_PADDING_X;
         (left, right.max(left + 1.0))
     }
 

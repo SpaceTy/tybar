@@ -198,8 +198,9 @@ impl PowerWidget {
     }
 
     fn slider_x_bounds() -> (f32, f32) {
-        let left = POWER_PADDING + ROW_PADDING_X + ICON_WIDTH + ROW_GAP;
-        let right = POWER_WIDGET_WIDTH - POWER_PADDING - ROW_PADDING_X;
+        const LEFT_CORNER_WIDTH: f32 = 36.0;
+        let left = LEFT_CORNER_WIDTH + POWER_PADDING + ROW_PADDING_X + ICON_WIDTH + ROW_GAP;
+        let right = LEFT_CORNER_WIDTH + POWER_WIDGET_WIDTH - POWER_PADDING - ROW_PADDING_X;
         (left, right.max(left + 1.0))
     }
 
