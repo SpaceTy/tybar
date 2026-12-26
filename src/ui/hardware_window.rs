@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, point, px, rgb, rgba, size, Context, FontWeight, MouseButton, MouseDownEvent,
+    canvas, div, point, px, rgb, rgba, Context, FontWeight, MouseButton, MouseDownEvent,
     MouseUpEvent, PathBuilder, Render, Subscription, Window,
 };
 
@@ -16,7 +16,7 @@ use crate::ui::{
 
 pub const HARDWARE_WIDGET_WIDTH: f32 = 166.0;
 pub const HARDWARE_WIDGET_HEIGHT: f32 = 168.0;
-const CPU_GRAPH_EXTRA_HEIGHT: f32 = 90.0;
+pub const CPU_GRAPH_EXTRA_WIDTH: f32 = 180.0;
 const CPU_GRAPH_ANIM_DURATION: Duration = Duration::from_millis(260);
 pub const HISTORY_LEN: usize = 30;
 
@@ -387,8 +387,8 @@ impl HardwareWidget {
         .detach();
     }
 
-    fn current_height(&self) -> f32 {
-        (HARDWARE_WIDGET_HEIGHT + CPU_GRAPH_EXTRA_HEIGHT * self.cpu_expand_progress).round()
+    fn current_width(&self) -> f32 {
+        (HARDWARE_WIDGET_WIDTH + CPU_GRAPH_EXTRA_WIDTH * self.cpu_expand_progress).round()
     }
 
     pub fn toggle_cpu_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -399,16 +399,6 @@ impl HardwareWidget {
         let start = self.cpu_expand_progress;
         let target = if expanding { 1.0 } else { 0.0 };
         let start_time = Instant::now();
-        let fillet_extra = if self.flush_right { 36.0 } else { 72.0 };
-
-        // Resize the window once up front when expanding so the compositor
-        // doesn't hitch or drop frames on repeated per-frame resizes.
-        if expanding {
-            window.resize(size(
-                px(HARDWARE_WIDGET_WIDTH + fillet_extra),
-                px(HARDWARE_WIDGET_HEIGHT + CPU_GRAPH_EXTRA_HEIGHT),
-            ));
-        }
 
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
@@ -425,26 +415,20 @@ impl HardwareWidget {
             let progress = start + (target - start) * eased;
             let done = raw_t >= 1.0;
 
-            let keep_going = match this.update_in(cx, |this, window, cx| {
+            let keep_going = match this.update_in(cx, |this, _window, cx| {
                 if this.cpu_anim_gen != gen {
                     return false;
                 }
                 this.cpu_expand_progress = if done { target } else { progress };
                 if anim_debug_enabled() {
                     println!(
-                        "[HW-ANIM] expanding={} raw_t={:.3} progress={:.3} height={:.1} done={}",
+                        "[HW-ANIM] expanding={} raw_t={:.3} progress={:.3} width={:.1} done={}",
                         expanding,
                         raw_t,
                         this.cpu_expand_progress,
-                        this.current_height(),
+                        this.current_width(),
                         done
                     );
-                }
-                if done && !expanding {
-                    window.resize(size(
-                        px(HARDWARE_WIDGET_WIDTH + fillet_extra),
-                        px(HARDWARE_WIDGET_HEIGHT),
-                    ));
                 }
                 cx.notify();
                 !done
@@ -574,11 +558,17 @@ impl HardwareWidget {
         let cores = history.len();
 
         div()
+            .w(px(CPU_GRAPH_EXTRA_WIDTH))
+            .flex_shrink_0()
+            .h_full()
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .px(px(4.))
-            .pt(px(2.))
+            .gap(px(6.))
+            .py(px(10.))
+            .pl(px(10.))
+            .pr(px(6.))
+            .border_r_1()
+            .border_color(rgba(0xffffff1a))
             .child(
                 div()
                     .flex()
@@ -601,8 +591,9 @@ impl HardwareWidget {
             )
             .child(
                 div()
+                    .flex_1()
                     .w_full()
-                    .h(px(62.))
+                    .min_h(px(0.))
                     .rounded(px(6.))
                     .bg(rgba(0xffffff0f))
                     .overflow_hidden()
@@ -612,7 +603,7 @@ impl HardwareWidget {
                             move |bounds, _, window, _| {
                                 let w = bounds.size.width.as_f32().max(1.0);
                                 let h = bounds.size.height.as_f32().max(1.0);
-                                let pad = 4.0;
+                                let pad = 6.0;
                                 let plot_h = (h - pad * 2.0).max(1.0);
                                 let step_x = w / (HISTORY_LEN.saturating_sub(1).max(1) as f32);
 
@@ -664,41 +655,16 @@ impl Render for HardwareWidget {
         };
         let power_pct = (parse_power_ratio(&power_text) * 100.0) as u32;
 
-        let body = div()
-            .id("hardware-widget-root")
-            .w_full()
-            .h(px(self.current_height()))
-            .overflow_hidden()
+        let gauges = div()
+            .w(px(HARDWARE_WIDGET_WIDTH))
+            .flex_shrink_0()
+            .h_full()
             .flex()
             .flex_col()
-            .justify_start()
+            .justify_center()
             .gap(px(2.))
-            .py(px(10.))
+            .py(px(8.))
             .px(px(4.))
-            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
-            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.mouse_down = true;
-                    this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
-                    this.mouse_down = false;
-                    this.swipe_start = None;
-                }),
-            )
             .child(
                 div()
                     .flex()
@@ -758,23 +724,74 @@ impl Render for HardwareWidget {
                         self.history.power.clone(),
                         cx,
                     )),
+            );
+
+        let body = div()
+            .id("hardware-widget-root")
+            .w_full()
+            .h(px(HARDWARE_WIDGET_HEIGHT))
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .items_stretch()
+            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
+            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
+            .bg(rgba(0x000000ff))
+            .text_color(rgb(0xffffff))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
+                    this.mouse_down = true;
+                    this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
+                    this.mouse_down = false;
+                    this.swipe_start = None;
+                }),
             )
             .when(self.cpu_expand_progress > 0.001, |el| {
                 el.child(
                     div()
-                        .w_full()
-                        .h(px((CPU_GRAPH_EXTRA_HEIGHT * self.cpu_expand_progress).round()))
+                        .w(px((CPU_GRAPH_EXTRA_WIDTH * self.cpu_expand_progress).round()))
+                        .h_full()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
                         .overflow_hidden()
                         .child(self.render_cpu_graph()),
                 )
-            });
+            })
+            .child(gauges);
 
-        wrap_widget_animation_with_corners(
+        let fillet_extra = if self.flush_right { 36.0 } else { 72.0 };
+        let inner = wrap_widget_animation_with_corners(
             "hardware-widget",
             self.close_started.is_some(),
-            self.current_height(),
+            HARDWARE_WIDGET_HEIGHT,
             self.flush_right,
             body,
-        )
+        );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .child(
+                div()
+                    .w(px(self.current_width() + fillet_extra))
+                    .h_full()
+                    .child(inner),
+            )
     }
 }
