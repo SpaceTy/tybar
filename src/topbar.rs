@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::tray::{TrayItem, TrayMenu, TrayService};
 use crate::ui::battery_window::{BatteryWidget, BATTERY_WIDGET_WIDTH};
 use crate::ui::language_window::{language_widget_width, LanguageWidget};
+use crate::ui::launcher_window::LauncherWidget;
 use crate::ui::power_window::{PowerWidget, POWER_WIDGET_WIDTH};
 use crate::ui::sound_window::{SoundWidget, SOUND_WIDGET_WIDTH};
 use crate::ui::hardware_window::{
@@ -42,6 +43,7 @@ const BAR_HEIGHT: f32 = 28.0;
 /// add its module id here and wire its window handle into `notify_swipe_widget`,
 /// `close_swipe_widget`, and the `match target` dispatch below.
 const SWIPEABLE_WIDGETS: &[&str] = &[
+    "appmenu",
     "language",
     "network",
     "bluetooth",
@@ -63,7 +65,7 @@ struct ElementPosition {
     right_distance: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkspaceInfo {
     idx: u64,
     is_focused: bool,
@@ -107,6 +109,8 @@ pub struct TopBar {
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     battery_window: Option<WindowHandle<BatteryWidget>>,
     language_window: Option<WindowHandle<LanguageWidget>>,
+    launcher_window: Option<WindowHandle<LauncherWidget>>,
+    launcher_apps: Vec<crate::launcher::AppEntry>,
     power_window: Option<WindowHandle<PowerWidget>>,
     sound_window: Option<WindowHandle<SoundWidget>>,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
@@ -124,6 +128,7 @@ pub struct TopBar {
     wifi_service: Arc<Mutex<WifiService>>,
     swipe_start: Option<(f32, f32, Instant)>,
     swipe_target: Option<&'static str>,
+    swipe_suppressed_click: bool,
     config: Config,
 }
 
@@ -153,6 +158,8 @@ impl TopBar {
             bt_window: None,
             battery_window: None,
             language_window: None,
+            launcher_window: None,
+            launcher_apps: Vec::new(),
             power_window: None,
             sound_window: None,
             updates_window: None,
@@ -170,12 +177,17 @@ impl TopBar {
             wifi_service: Arc::new(Mutex::new(WifiService::new())),
             swipe_start: None,
             swipe_target: None,
+            swipe_suppressed_click: false,
             config,
         };
 
-        // Instant niri keyboard layout updates via event-stream
+        // Instant niri keyboard layout and workspace updates via event-stream
         {
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, usize)>();
+            enum NiriEvent {
+                Language(String, usize),
+                Workspaces(Vec<WorkspaceInfo>),
+            }
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<NiriEvent>();
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
                 let mut child = match niri_cmd()
@@ -214,7 +226,10 @@ impl TopBar {
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0) as usize;
                         if let Some(name) = names.get(idx) {
-                            if tx.unbounded_send((layout_name_to_flag(name), idx)).is_err() {
+                            if tx
+                                .unbounded_send(NiriEvent::Language(layout_name_to_flag(name), idx))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -240,9 +255,33 @@ impl TopBar {
                                     }
                                 }
                             }
-                            if tx.unbounded_send((layout_name_to_flag(name), idx)).is_err() {
+                            if tx
+                                .unbounded_send(NiriEvent::Language(layout_name_to_flag(name), idx))
+                                .is_err()
+                            {
                                 break;
                             }
+                        }
+                    } else if let Some(arr) = val
+                        .get("WorkspacesChanged")
+                        .and_then(|v| v.get("workspaces"))
+                        .and_then(|v| v.as_array())
+                    {
+                        if tx
+                            .unbounded_send(NiriEvent::Workspaces(parse_niri_workspaces(arr)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if val.get("WorkspaceActivated").is_some()
+                        || val.get("WorkspaceActiveWindowChanged").is_some()
+                        || val.get("WorkspaceUrgencyChanged").is_some()
+                    {
+                        if tx
+                            .unbounded_send(NiriEvent::Workspaces(read_niri_workspaces()))
+                            .is_err()
+                        {
+                            break;
                         }
                     }
                 }
@@ -251,21 +290,29 @@ impl TopBar {
 
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
-                while let Some((flag, idx)) = rx.next().await {
+                while let Some(event) = rx.next().await {
                     let ok = this
-                        .update(cx, |this, cx| {
-                            if this.state.language != flag {
-                                this.state.language = flag;
-                                cx.notify();
+                        .update(cx, |this, cx| match event {
+                            NiriEvent::Language(flag, idx) => {
+                                if this.state.language != flag {
+                                    this.state.language = flag;
+                                    cx.notify();
+                                }
+                                if let Some(handle) = &this.language_window {
+                                    if handle
+                                        .update(cx, |w, _, cx| {
+                                            w.set_current_idx(idx, cx);
+                                        })
+                                        .is_err()
+                                    {
+                                        this.language_window = None;
+                                    }
+                                }
                             }
-                            if let Some(handle) = &this.language_window {
-                                if handle
-                                    .update(cx, |w, _, cx| {
-                                        w.set_current_idx(idx, cx);
-                                    })
-                                    .is_err()
-                                {
-                                    this.language_window = None;
+                            NiriEvent::Workspaces(workspaces) => {
+                                if this.state.workspaces != workspaces {
+                                    this.state.workspaces = workspaces;
+                                    cx.notify();
                                 }
                             }
                         })
@@ -547,6 +594,14 @@ impl TopBar {
                     self.battery_window = None;
                 }
             }
+            "appmenu" => {
+                if let Some(h) = &self.launcher_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.launcher_window = None;
+                }
+            }
             "language" => {
                 if let Some(h) = &self.language_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
@@ -605,6 +660,11 @@ impl TopBar {
             }
             "battery" => {
                 if let Some(h) = self.battery_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "appmenu" => {
+                if let Some(h) = self.launcher_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
@@ -712,6 +772,55 @@ impl TopBar {
             disk_pct: self.state.disk_pct,
             power_watts: self.state.power_watts.clone(),
         }
+    }
+
+    fn toggle_launcher_widget(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.launcher_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let initial_apps = self.launcher_apps.clone();
+        let initial_count = if initial_apps.is_empty() {
+            crate::ui::launcher_window::LAUNCHER_MAX_VISIBLE_ROWS
+        } else {
+            initial_apps.len()
+        };
+        let (options, widget_height) = crate::build_launcher_window_options(cx, initial_count);
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| LauncherWidget::new(window, cx, initial_apps, widget_height))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.launcher_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+
+        let refresh_task = cx
+            .background_executor()
+            .spawn(async move { crate::launcher::load_applications() });
+        cx.spawn(async move |this, cx| {
+            let apps = refresh_task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.launcher_apps = apps.clone();
+                if let Some(handle) = &this.launcher_window {
+                    let _ = handle.update(cx, |widget, _window, cx| {
+                        widget.set_results(apps, cx);
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn toggle_language_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -1187,7 +1296,7 @@ impl TopBar {
         text_size: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let is_hovered = self.hovered.as_deref() == Some(id);
+        let is_hovered = self.hovered.as_deref() == Some(id) && id != "appmenu";
         let bg = if is_hovered {
             rgba(0xffffff1a)
         } else {
@@ -1262,15 +1371,37 @@ impl Render for TopBar {
 
         let s = &self.state;
 
-        // Left: app menu icon
-        let appmenu = self
-            .module_pill("appmenu", Some(("icons/arch.svg", 0xf38ba8)), "", 15.0, cx)
+        // Left: Arch logo button
+        let arch = self
+            .module_pill("arch", Some(("icons/arch.svg", 0xf38ba8)), "", 15.0, cx)
             .mr(px(0.))
             .on_mouse_down(
                 MouseButton::Left,
+                cx.listener(|this, event, _, cx| {
+                    this.record_position("arch", event);
+                    this.toggle_launcher_widget(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
                 cx.listener(|this, event, _, _| {
-                    this.record_position("appmenu", event);
-                    spawn_shell("~/.config/niri/scripts/walker.sh");
+                    this.record_position("arch", event);
+                    spawn_detached("niri", &["msg", "action", "show-hotkey-overlay"]);
+                }),
+            );
+
+        // Center: app menu (no icon)
+        let appmenu = self
+            .module_pill("appmenu", None, "", 15.0, cx)
+            .min_w(px(120.))
+            .h(px(BAR_HEIGHT))
+            .mr(px(0.))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _, cx| {
+                    if !this.swipe_suppressed_click && this.swipe_target.is_none() {
+                        this.toggle_launcher_widget(cx);
+                    }
                 }),
             )
             .on_mouse_down(
@@ -1308,8 +1439,6 @@ impl Render for TopBar {
             let is_hovered = self.hovered.as_deref() == Some(ws_key.as_str());
             let bg_color = if ws.is_focused {
                 rgba(0xffffff2e)
-            } else if ws.is_urgent {
-                rgba(0xf38ba8cc)
             } else if is_hovered {
                 rgba(0xffffff1a)
             } else {
@@ -1888,6 +2017,7 @@ impl Render for TopBar {
 
         // Root bar container
         let mut elements: HashMap<&'static str, gpui::AnyElement> = HashMap::new();
+        elements.insert("arch", arch.into_any_element());
         elements.insert("appmenu", appmenu.into_any_element());
         elements.insert("workspaces", ws_row.into_any_element());
         elements.insert("language", lang.into_any_element());
@@ -1908,6 +2038,13 @@ impl Render for TopBar {
             }
         }
 
+        let mut center_row = div().flex().flex_row().items_center().gap(px(2.));
+        for name in &self.config.layout.center {
+            if let Some(el) = elements.remove(name.as_str()) {
+                center_row = center_row.child(el);
+            }
+        }
+
         let mut right_row = div().flex().flex_row().items_center().gap(px(2.));
         for name in &self.config.layout.right {
             if let Some(el) = elements.remove(name.as_str()) {
@@ -1923,6 +2060,7 @@ impl Render for TopBar {
                     let y = event.position.y.as_f32();
                     this.swipe_start = Some((x, y, Instant::now()));
                     this.swipe_target = None;
+                    this.swipe_suppressed_click = false;
                 });
             }
         });
@@ -1983,6 +2121,11 @@ impl Render for TopBar {
                     first_mouse: false,
                 };
                 match target {
+                    "appmenu" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_launcher_widget(cx);
+                        }
+                    }
                     "language" => {
                         if !this.notify_swipe_widget(target, cx) {
                             this.toggle_language_widget(&synth_event, cx);
@@ -2039,6 +2182,7 @@ impl Render for TopBar {
                 let _ = entity.update(cx, |this, cx| {
                     this.swipe_start = None;
                     if let Some(target) = this.swipe_target.take() {
+                        this.swipe_suppressed_click = true;
                         let last_y = crate::ui::get_swipe_drag_y().unwrap_or(0.0);
                         if last_y < 100.0 {
                             this.close_swipe_widget(target, cx);
@@ -2071,9 +2215,11 @@ impl Render for TopBar {
                     let y = event.position.y.as_f32();
                     this.swipe_start = Some((x, y, Instant::now()));
                     this.swipe_target = None;
+                    this.swipe_suppressed_click = false;
                 }),
             )
             .child(left_row)
+            .child(center_row)
             .child(right_row)
     }
 }
@@ -2266,6 +2412,22 @@ fn niri_cmd() -> Command {
     cmd
 }
 
+fn parse_niri_workspaces(arr: &[serde_json::Value]) -> Vec<WorkspaceInfo> {
+    let mut workspaces: Vec<WorkspaceInfo> = arr
+        .iter()
+        .filter_map(|w| {
+            Some(WorkspaceInfo {
+                idx: w.get("idx")?.as_u64()?,
+                is_focused: w.get("is_focused").and_then(|v| v.as_bool()).unwrap_or(false),
+                is_urgent: w.get("is_urgent").and_then(|v| v.as_bool()).unwrap_or(false),
+                has_windows: w.get("active_window_id").map(|v| !v.is_null()).unwrap_or(false),
+            })
+        })
+        .collect();
+    workspaces.sort_by_key(|w| w.idx);
+    workspaces
+}
+
 fn read_niri_workspaces() -> Vec<WorkspaceInfo> {
     let output = niri_cmd()
         .args(["msg", "-j", "workspaces"])
@@ -2280,19 +2442,7 @@ fn read_niri_workspaces() -> Vec<WorkspaceInfo> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
-    let mut workspaces: Vec<WorkspaceInfo> = arr
-        .iter()
-        .filter_map(|w| {
-            Some(WorkspaceInfo {
-                idx: w.get("idx")?.as_u64()?,
-                is_focused: w.get("is_focused").and_then(|v| v.as_bool()).unwrap_or(false),
-                is_urgent: w.get("is_urgent").and_then(|v| v.as_bool()).unwrap_or(false),
-                has_windows: w.get("active_window_id").map(|v| !v.is_null()).unwrap_or(false),
-            })
-        })
-        .collect();
-    workspaces.sort_by_key(|w| w.idx);
-    workspaces
+    parse_niri_workspaces(arr)
 }
 
 fn layout_name_to_flag(name: &str) -> String {
