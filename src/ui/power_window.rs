@@ -1,26 +1,34 @@
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, linear_color_stop, linear_gradient, px, rgb, rgba, svg, App, ClickEvent, Context,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Subscription,
-    Window,
+    div, px, rgb, rgba, svg, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Render, Subscription, Window,
 };
 
 use crate::brightness::BrightnessService;
 use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
-pub const CONTROL_WIDGET_WIDTH: f32 = 350.0;
-const CONTROL_PADDING: f32 = 8.0;
-const CONTROL_GAP: f32 = 4.0;
-const CONTROL_ROW_HEIGHT: f32 = 66.0;
+pub const POWER_WIDGET_WIDTH: f32 = 350.0;
+const POWER_PADDING: f32 = 8.0;
+const POWER_GAP: f32 = 4.0;
+const POWER_ROW_HEIGHT: f32 = 66.0;
+const DIVIDER_HEIGHT: f32 = 1.0;
+const ACTION_ROW_HEIGHT: f32 = 60.0;
 
-pub fn control_widget_height(has_kbd: bool) -> f32 {
-    let rows = if has_kbd { 2.0 } else { 1.0 };
-    (CONTROL_PADDING * 2.0 + rows * CONTROL_ROW_HEIGHT + (rows - 1.0) * CONTROL_GAP).round()
+pub fn power_widget_height(has_kbd: bool) -> f32 {
+    let slider_rows = if has_kbd { 2.0 } else { 1.0 };
+    (POWER_PADDING * 2.0
+        + slider_rows * POWER_ROW_HEIGHT
+        + (slider_rows - 1.0) * POWER_GAP
+        + POWER_GAP
+        + DIVIDER_HEIGHT
+        + POWER_GAP
+        + ACTION_ROW_HEIGHT)
+        .round()
 }
 
-const HEADER_HEIGHT: f32 = 46.0;
 const TRACK_HEIGHT: f32 = 4.0;
 const THUMB_SIZE: f32 = 18.0;
 const ROW_PADDING_X: f32 = 12.0;
@@ -33,7 +41,44 @@ enum SliderKind {
     KbdBrightness,
 }
 
-pub struct ControlWidget {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerAction {
+    Logout,
+    Reboot,
+    SoftReboot,
+    Shutdown,
+}
+
+impl PowerAction {
+    fn run(self) {
+        let result = match self {
+            PowerAction::Logout => {
+                if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
+                    Command::new("loginctl")
+                        .args(["terminate-session", &session_id])
+                        .spawn()
+                } else if let Ok(user) = std::env::var("USER") {
+                    Command::new("loginctl")
+                        .args(["terminate-user", &user])
+                        .spawn()
+                } else {
+                    Command::new("loginctl")
+                        .args(["terminate-session", "self"])
+                        .spawn()
+                }
+            }
+            PowerAction::Reboot => Command::new("systemctl").arg("reboot").spawn(),
+            PowerAction::SoftReboot => Command::new("systemctl").arg("soft-reboot").spawn(),
+            PowerAction::Shutdown => Command::new("systemctl").arg("poweroff").spawn(),
+        };
+
+        if let Err(err) = result {
+            eprintln!("Failed to execute power action {self:?}: {err}");
+        }
+    }
+}
+
+pub struct PowerWidget {
     screen_brightness: f64,
     kbd_brightness: f64,
     has_kbd_brightness: bool,
@@ -47,31 +92,7 @@ pub struct ControlWidget {
     _subscriptions: Vec<Subscription>,
 }
 
-fn icon_button(
-    id: &'static str,
-    icon_path: &'static str,
-    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(28.))
-        .rounded_sm()
-        .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xffffff1a)))
-        .active(|style| style.opacity(0.7))
-        .on_click(listener)
-        .child(
-            svg()
-                .path(icon_path)
-                .size(px(16.))
-                .text_color(rgb(0xffffff)),
-        )
-}
-
-impl ControlWidget {
+impl PowerWidget {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, flush_right: bool) -> Self {
         let has_kbd_brightness = BrightnessService::get_kbd_brightness().is_ok();
         let mut this = Self {
@@ -177,8 +198,8 @@ impl ControlWidget {
     }
 
     fn slider_x_bounds() -> (f32, f32) {
-        let left = CONTROL_PADDING + ROW_PADDING_X + ICON_WIDTH + ROW_GAP;
-        let right = CONTROL_WIDGET_WIDTH - CONTROL_PADDING - ROW_PADDING_X;
+        let left = POWER_PADDING + ROW_PADDING_X + ICON_WIDTH + ROW_GAP;
+        let right = POWER_WIDGET_WIDTH - POWER_PADDING - ROW_PADDING_X;
         (left, right.max(left + 1.0))
     }
 
@@ -209,21 +230,6 @@ impl ControlWidget {
             .detach();
     }
 
-    fn render_header(&mut self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .py(px(4.))
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Controls"),
-            )
-            .child(div().flex_1())
-    }
-
     fn render_slider_row(
         &self,
         id: &'static str,
@@ -246,7 +252,7 @@ impl ControlWidget {
             .items_center()
             .gap(px(ROW_GAP))
             .px(px(ROW_PADDING_X))
-            .h(px(CONTROL_ROW_HEIGHT))
+            .h(px(POWER_ROW_HEIGHT))
             .child(
                 div()
                     .w(px(ICON_WIDTH))
@@ -320,6 +326,91 @@ impl ControlWidget {
             )
     }
 
+    fn render_power_button(
+        &self,
+        id: &'static str,
+        icon_path: &'static str,
+        label: &'static str,
+        action: PowerAction,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded_xl()
+            .cursor_pointer()
+            .bg(rgba(0xffffff12))
+            .hover(|style| style.bg(rgba(0xffffff24)))
+            .active(|style| style.bg(rgba(0xffffff33)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, _window, _cx| {
+                    this.swipe_ignore = true;
+                }),
+            )
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.start_close(window, cx);
+                action.run();
+            }))
+            .child(
+                svg()
+                    .path(icon_path)
+                    .size(px(18.))
+                    .text_color(rgb(0xffffff)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(0xffffffd9))
+                    .child(label),
+            )
+    }
+
+    fn render_power_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .h(px(ACTION_ROW_HEIGHT))
+            .px(px(4.))
+            .child(self.render_power_button(
+                "power-logout",
+                "icons/logout.svg",
+                "Logout",
+                PowerAction::Logout,
+                cx,
+            ))
+            .child(self.render_power_button(
+                "power-reboot",
+                "icons/reboot.svg",
+                "Reboot",
+                PowerAction::Reboot,
+                cx,
+            ))
+            .child(self.render_power_button(
+                "power-soft-reboot",
+                "icons/refresh.svg",
+                "Soft Reboot",
+                PowerAction::SoftReboot,
+                cx,
+            ))
+            .child(self.render_power_button(
+                "power-shutdown",
+                "icons/power.svg",
+                "Shutdown",
+                PowerAction::Shutdown,
+                cx,
+            ))
+    }
+
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.mouse_down = false;
         self.dragging_slider = None;
@@ -342,17 +433,17 @@ impl ControlWidget {
     }
 }
 
-impl Render for ControlWidget {
+impl Render for PowerWidget {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = div()
-            .id("control-root")
+            .id("power-root")
             .flex_1()
             .h_full()
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(CONTROL_GAP))
-            .p(px(CONTROL_PADDING))
+            .gap(px(POWER_GAP))
+            .p(px(POWER_PADDING))
             .when(self.flush_right, |el| el.rounded_bl(px(12.)))
             .when(!self.flush_right, |el| el.rounded_b(px(12.)))
             .bg(rgba(0x000000ff))
@@ -415,12 +506,14 @@ impl Render for ControlWidget {
                     self.kbd_brightness,
                     cx,
                 ))
-            });
+            })
+            .child(div().w_full().h(px(DIVIDER_HEIGHT)).bg(rgba(0xffffff22)))
+            .child(self.render_power_actions(cx));
 
         wrap_widget_animation_with_corners(
-            "control-widget",
+            "power-widget",
             self.close_started.is_some(),
-            control_widget_height(self.has_kbd_brightness),
+            power_widget_height(self.has_kbd_brightness),
             self.flush_right,
             body,
         )

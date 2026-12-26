@@ -64,6 +64,8 @@ impl AssetSource for Assets {
                 Some(include_bytes!("../assets/icons/microphone-sensitivity-muted.svg").as_slice())
             }
             "icons/power.svg" => Some(include_bytes!("../assets/icons/power.svg").as_slice()),
+            "icons/logout.svg" => Some(include_bytes!("../assets/icons/logout.svg").as_slice()),
+            "icons/reboot.svg" => Some(include_bytes!("../assets/icons/reboot.svg").as_slice()),
             "icons/arch.svg" => Some(include_bytes!("../assets/icons/arch.svg").as_slice()),
             "icons/apps.svg" => Some(include_bytes!("../assets/icons/apps.svg").as_slice()),
             "icons/download.svg" => Some(include_bytes!("../assets/icons/download.svg").as_slice()),

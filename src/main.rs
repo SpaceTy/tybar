@@ -436,18 +436,18 @@ pub fn build_updates_window_options(
     }
 }
 
-pub fn build_control_window_options(
+pub fn build_power_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
     flush_right: bool,
 ) -> WindowOptions {
     let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::control_window::CONTROL_WIDGET_WIDTH + fillet_extra);
+    let width = px(crate::ui::power_window::POWER_WIDGET_WIDTH + fillet_extra);
     let has_kbd = crate::brightness::BrightnessService::get_kbd_brightness().is_ok();
-    let height = px(crate::ui::control_window::control_widget_height(has_kbd));
+    let height = px(crate::ui::power_window::power_widget_height(has_kbd));
     let window_size = Size { width, height };
     let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.controlwidget".to_string());
+    let app_id = Some("com.powerwidget".to_string());
 
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         WindowOptions {
@@ -459,7 +459,7 @@ pub fn build_control_window_options(
             app_id,
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "control-widget".to_string(),
+                namespace: "power-widget".to_string(),
                 layer: Layer::Top,
                 anchor: Anchor::TOP | Anchor::RIGHT,
                 exclusive_zone: Some(px(0.)),

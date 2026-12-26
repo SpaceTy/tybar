@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
 use crate::tray::{TrayItem, TrayMenu, TrayService};
-use crate::ui::control_window::{ControlWidget, CONTROL_WIDGET_WIDTH};
+use crate::ui::power_window::{PowerWidget, POWER_WIDGET_WIDTH};
 use crate::ui::sound_window::{SoundWidget, SOUND_WIDGET_WIDTH};
 use crate::ui::hardware_window::{
     HardwareHistory, HardwareSnapshot, HardwareWidget, HARDWARE_WIDGET_WIDTH,
@@ -101,7 +101,7 @@ pub struct TopBar {
     prev_cpu: Option<(u64, u64)>,
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
-    control_window: Option<WindowHandle<ControlWidget>>,
+    power_window: Option<WindowHandle<PowerWidget>>,
     sound_window: Option<WindowHandle<SoundWidget>>,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
     updates_state: Arc<Mutex<UpdatesState>>,
@@ -145,7 +145,7 @@ impl TopBar {
             prev_cpu: read_cpu_times(),
             hovered: None,
             bt_window: None,
-            control_window: None,
+            power_window: None,
             sound_window: None,
             updates_window: None,
             updates_state: Arc::new(Mutex::new(UpdatesState::default())),
@@ -492,11 +492,11 @@ impl TopBar {
                 }
             }
             "exit" => {
-                if let Some(h) = &self.control_window {
+                if let Some(h) = &self.power_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
                     }
-                    self.control_window = None;
+                    self.power_window = None;
                 }
             }
             "audio" => {
@@ -540,7 +540,7 @@ impl TopBar {
                 }
             }
             "exit" => {
-                if let Some(h) = self.control_window.take() {
+                if let Some(h) = self.power_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
@@ -849,8 +849,8 @@ impl TopBar {
         .detach();
     }
 
-    fn toggle_control_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if let Some(handle) = self.control_window.take() {
+    fn toggle_power_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.power_window.take() {
             if handle
                 .update(cx, |widget, window, cx| {
                     widget.start_close(window, cx);
@@ -862,18 +862,18 @@ impl TopBar {
         }
 
         let pos = self.record_position("exit", event);
-        let raw_right_margin = pos.right_distance - (CONTROL_WIDGET_WIDTH + 72.0) / 2.0;
+        let raw_right_margin = pos.right_distance - (POWER_WIDGET_WIDTH + 72.0) / 2.0;
         let flush_right = raw_right_margin <= 0.0;
         let right_margin = raw_right_margin.max(0.0).round();
-        let options = crate::build_control_window_options(cx, Some(right_margin), flush_right);
+        let options = crate::build_power_window_options(cx, Some(right_margin), flush_right);
 
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| ControlWidget::new(window, cx, flush_right))
+            cx.new(move |cx| PowerWidget::new(window, cx, flush_right))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
                 let _ = this.update(cx, |this, _| {
-                    this.control_window = Some(handle);
+                    this.power_window = Some(handle);
                 });
             }
         })
@@ -1721,7 +1721,7 @@ impl Render for TopBar {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, cx| {
-                    this.toggle_control_widget(event, cx);
+                    this.toggle_power_widget(event, cx);
                 }),
             )
             .on_mouse_down(
@@ -1865,7 +1865,7 @@ impl Render for TopBar {
                     }
                     "exit" => {
                         if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_control_widget(&synth_event, cx);
+                            this.toggle_power_widget(&synth_event, cx);
                         }
                     }
                     "audio" => {
