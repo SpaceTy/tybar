@@ -185,7 +185,7 @@ pub struct TopBar {
     wifi_service: Arc<Mutex<WifiService>>,
     swipe_start: Option<(f32, f32, Instant)>,
     swipe_target: Option<PopupKind>,
-    swipe_suppressed_click: bool,
+    launcher_click_armed: bool,
     config: Config,
 }
 
@@ -244,7 +244,7 @@ impl TopBar {
             wifi_service: Arc::new(Mutex::new(WifiService::new())),
             swipe_start: None,
             swipe_target: None,
-            swipe_suppressed_click: false,
+            launcher_click_armed: false,
             config,
         };
 
@@ -1191,6 +1191,20 @@ impl TopBar {
         .detach();
     }
 
+    // A button press can unfocus the launcher before GPUI delivers mouse-down.
+    // Treat an in-flight close as part of this click, even for a long press.
+    fn dismiss_visible_launcher(&self, cx: &mut Context<Self>) -> bool {
+        self.launcher_window.is_some_and(|handle| {
+            handle.update(cx, |widget, window, cx| {
+                if widget.is_hidden() {
+                    return false;
+                }
+                widget.start_close(window, cx);
+                true
+            }).unwrap_or(false)
+        })
+    }
+
     fn toggle_launcher_widget(&mut self, cx: &mut Context<Self>) {
         if let Some(toggle) = &mut self.launcher_pending_toggle {
             *toggle = !*toggle;
@@ -1805,7 +1819,9 @@ impl Render for TopBar {
                 MouseButton::Left,
                 cx.listener(|this, event, _, cx| {
                     this.record_position("arch", event, cx);
-                    this.toggle_launcher_widget(cx);
+                    if !this.dismiss_visible_launcher(cx) {
+                        this.toggle_launcher_widget(cx);
+                    }
                 }),
             )
             .on_mouse_down(
@@ -1822,10 +1838,20 @@ impl Render for TopBar {
             .min_w(px(120.))
             .h(px(BAR_HEIGHT))
             .mr(px(0.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.launcher_click_armed = !this.dismiss_visible_launcher(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.launcher_click_armed = false),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _event, _, cx| {
-                    if !this.swipe_suppressed_click && this.swipe_target.is_none() {
+                    if std::mem::take(&mut this.launcher_click_armed) && this.swipe_target.is_none() {
                         this.toggle_launcher_widget(cx);
                     }
                 }),
@@ -2520,7 +2546,6 @@ impl Render for TopBar {
                     let y = event.position.y.as_f32();
                     this.swipe_start = Some((x, y, Instant::now()));
                     this.swipe_target = None;
-                    this.swipe_suppressed_click = false;
                 }),
             )
             .child(swipe_handlers)
@@ -2542,7 +2567,6 @@ impl TopBar {
                 let y = event.position.y.as_f32();
                 this.swipe_start = Some((x, y, Instant::now()));
                 this.swipe_target = None;
-                this.swipe_suppressed_click = false;
             });
         });
 
@@ -2594,6 +2618,7 @@ impl TopBar {
                     this.swipe_start = None;
                     return;
                 };
+                this.launcher_click_armed = false;
                 this.swipe_target = Some(target);
                 crate::ui::set_swipe_drag_y(Some(y.max(0.0)));
 
@@ -2616,7 +2641,7 @@ impl TopBar {
             let _ = entity.update(cx, |this, cx| {
                 this.swipe_start = None;
                 if let Some(target) = this.swipe_target.take() {
-                    this.swipe_suppressed_click = true;
+                    this.launcher_click_armed = false;
                     let last_y = crate::ui::get_swipe_drag_y().unwrap_or(0.0);
                     if last_y < 100.0 {
                         this.close_swipe_widget(target, cx);

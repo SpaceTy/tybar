@@ -133,6 +133,10 @@ impl LauncherWidget {
         this
     }
 
+    pub fn is_hidden(&self) -> bool {
+        self.popup.is_hidden()
+    }
+
     pub fn is_open(&self) -> bool {
         !self.popup.is_closing()
     }
