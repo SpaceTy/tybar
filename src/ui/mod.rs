@@ -66,6 +66,34 @@ pub fn clear_swipe_state() {
     }
 }
 
+/// Shared swipe-up-to-close constants matching the reference Bluetooth widget.
+pub const SWIPE_DRAG_START_PX: f32 = 10.0;
+pub const SWIPE_CLOSE_THRESHOLD_PX: f32 = 80.0;
+
+/// Update the live drag position for an upward swipe starting inside a widget window.
+/// Returns `true` when the gesture has crossed `SWIPE_DRAG_START_PX` and the widget
+/// should call `cx.notify()`.
+pub fn update_swipe_close_drag(start_y: f32, current_y: f32, widget_height: f32) -> bool {
+    let dy = start_y - current_y;
+    if dy >= SWIPE_DRAG_START_PX {
+        set_swipe_drag_y(Some((widget_height - dy).clamp(0.0, widget_height)));
+        true
+    } else {
+        false
+    }
+}
+
+/// Decide whether releasing an upward swipe should close the widget (`true`) or
+/// settle smoothly back open (`false`).
+pub fn finish_swipe_close(start_y: f32, end_y: f32) -> bool {
+    if start_y - end_y >= SWIPE_CLOSE_THRESHOLD_PX {
+        true
+    } else {
+        set_swipe_drag_y(None);
+        false
+    }
+}
+
 fn next_open_duration_slot() -> &'static Mutex<Option<Duration>> {
     static SLOT: OnceLock<Mutex<Option<Duration>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))

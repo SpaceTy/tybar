@@ -523,12 +523,9 @@ impl BluetoothWidget {
             return;
         }
 
-        let swipe_distance = start_y - y;
-        let _swipe_time = started_at.elapsed().as_secs_f64();
-        if swipe_distance >= 80.0 {
+        if crate::ui::finish_swipe_close(start_y, y) {
             self.start_close(window, cx);
         } else {
-            crate::ui::set_swipe_drag_y(None);
             cx.notify();
         }
     }
@@ -605,10 +602,8 @@ impl Render for BluetoothWidget {
                     return;
                 };
                 let y = event.position.y.as_f32();
-                let dy = start_y - y;
-                if dy >= 10.0 {
-                    let h = window.viewport_size().height.as_f32();
-                    crate::ui::set_swipe_drag_y(Some((h - dy).clamp(0.0, h)));
+                let h = window.viewport_size().height.as_f32();
+                if crate::ui::update_swipe_close_drag(start_y, y, h) {
                     cx.notify();
                 }
             }))
