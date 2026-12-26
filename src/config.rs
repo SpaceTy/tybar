@@ -45,6 +45,9 @@ pub struct Config {
     pub window_height: i32,
     pub theme: String,
     pub enable_bluetooth_functionality: bool,
+    pub world_clock_tz: String,
+    pub timer_notification_message: String,
+    pub timer_sound: String,
     pub layout: LayoutConfig,
 }
 
@@ -59,6 +62,9 @@ impl Default for Config {
             window_height: 400,
             theme: "auto".to_string(),
             enable_bluetooth_functionality: true,
+            world_clock_tz: "America/New_York".to_string(),
+            timer_notification_message: "Your quick timer is up.".to_string(),
+            timer_sound: "/usr/share/sounds/freedesktop/stereo/complete.oga".to_string(),
             layout: LayoutConfig::default(),
         }
     }

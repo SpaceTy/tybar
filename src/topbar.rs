@@ -21,6 +21,9 @@ use crate::ui::control_window::{ControlWidget, CONTROL_WIDGET_WIDTH};
 use crate::ui::hardware_window::{
     HardwareHistory, HardwareSnapshot, HardwareWidget, HARDWARE_WIDGET_WIDTH,
 };
+use crate::ui::time_window::{
+    spawn_timer_sound_loop, stop_timer_sound, TimeWidget, TimerState, TIME_WIDGET_WIDTH,
+};
 use crate::ui::wifi_window::WifiWidget;
 use crate::ui::window::BluetoothWidget;
 use crate::ui::{
@@ -30,6 +33,19 @@ use crate::wifi::WifiService;
 
 const BAR_HEIGHT: f32 = 28.0;
 const BLUETOOTH_WIDGET_WIDTH: f32 = 300.0;
+
+fn log_input(msg: &str) {
+    use std::io::Write;
+    let line = format!("[topbar] {msg}");
+    eprintln!("{line}");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/tybar-input.log")
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct ElementPosition {
@@ -79,16 +95,23 @@ pub struct TopBar {
     hardware_history: HardwareHistory,
     bar_width: f32,
     positions: HashMap<String, ElementPosition>,
+    pill_bounds: Arc<Mutex<HashMap<&'static str, Bounds<gpui::Pixels>>>>,
     prev_cpu: Option<(u64, u64)>,
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     control_window: Option<WindowHandle<ControlWidget>>,
     hw_window: Option<WindowHandle<HardwareWidget>>,
+    time_window: Option<WindowHandle<TimeWidget>>,
+    timer_state: Arc<Mutex<TimerState>>,
+    timer_alerting: bool,
+    timer_sound_child: Arc<Mutex<Option<std::process::Child>>>,
+    world_clock_tz: Arc<Mutex<String>>,
     tray_menu_window: Option<WindowHandle<TrayMenuPopup>>,
     bluetooth_service: Arc<Mutex<BluetoothService>>,
     tray_service: Option<Arc<TrayService>>,
     wifi_window: Option<WindowHandle<WifiWidget>>,
     wifi_service: Arc<Mutex<WifiService>>,
+    swipe_start: Option<(f32, f32, Instant)>,
     config: Config,
 }
 
@@ -112,16 +135,23 @@ impl TopBar {
             hardware_history: HardwareHistory::default(),
             bar_width,
             positions: HashMap::new(),
+            pill_bounds: Arc::new(Mutex::new(HashMap::new())),
             prev_cpu: read_cpu_times(),
             hovered: None,
             bt_window: None,
             control_window: None,
             hw_window: None,
+            time_window: None,
+            timer_state: Arc::new(Mutex::new(TimerState::default())),
+            timer_alerting: false,
+            timer_sound_child: Arc::new(Mutex::new(None)),
+            world_clock_tz: Arc::new(Mutex::new(config.world_clock_tz.clone())),
             tray_menu_window: None,
             bluetooth_service,
             tray_service,
             wifi_window: None,
             wifi_service: Arc::new(Mutex::new(WifiService::new())),
+            swipe_start: None,
             config,
         };
 
@@ -204,6 +234,55 @@ impl TopBar {
             .detach();
         }
 
+        // Instant volume updates via `pactl subscribe`
+        {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(u32, bool)>();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut child = match Command::new("pactl")
+                    .arg("subscribe")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    return;
+                };
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.contains("on sink ") || line.contains("on server") {
+                        let vol = read_volume();
+                        if tx.unbounded_send(vol).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = child.kill();
+            });
+
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while let Some((vol, muted)) = rx.next().await {
+                    let ok = this
+                        .update(cx, |this, cx| {
+                            if this.state.volume_pct != vol || this.state.volume_muted != muted {
+                                this.state.volume_pct = vol;
+                                this.state.volume_muted = muted;
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         // Fast poll (1s, immediate first run): clock, niri workspaces/layout, volume, cpu/mem
         let initial_prev_cpu = this.prev_cpu;
         cx.spawn(async move |this, cx| {
@@ -236,6 +315,23 @@ impl TopBar {
                 let ok = this
                     .update(cx, |this, cx| {
                         this.state.clock = clock;
+                        let timer_finished = this
+                            .timer_state
+                            .lock()
+                            .map(|mut timer| timer.tick())
+                            .unwrap_or(false);
+                        if timer_finished {
+                            stop_timer_sound(&this.timer_sound_child);
+                            if let Some(child) =
+                                spawn_timer_sound_loop(&this.config.timer_sound)
+                            {
+                                if let Ok(mut guard) = this.timer_sound_child.lock() {
+                                    *guard = Some(child);
+                                }
+                            }
+                            this.timer_alerting = true;
+                            this.open_time_widget_pinned(cx);
+                        }
                         this.state.workspaces = workspaces;
                         this.state.language = language;
                         this.state.volume_pct = vol;
@@ -400,7 +496,15 @@ impl TopBar {
         let open_task = cx.open_window(options, move |window, cx| {
             let bluetooth_service = bluetooth_service.clone();
             cx.new(move |cx| {
-                BluetoothWidget::new(window, cx, bluetooth_service, bt_enabled, powered, flush_right)
+                BluetoothWidget::new(
+                    window,
+                    cx,
+                    bluetooth_service,
+                    bt_enabled,
+                    powered,
+                    devices,
+                    flush_right,
+                )
             })
         });
         cx.spawn(async move |this, cx| {
@@ -480,10 +584,8 @@ impl TopBar {
             let (enabled, networks) = cx
                 .background_executor()
                 .spawn(async move {
-                    service_for_fetch
-                        .lock()
-                        .map(|service| (service.is_enabled(), service.get_networks()))
-                        .unwrap_or((false, Vec::new()))
+                    let service = crate::wifi::WifiService::new();
+                    (service.is_enabled(), service.get_networks())
                 })
                 .await;
 
@@ -513,6 +615,76 @@ impl TopBar {
                         this.wifi_window = Some(handle);
                     });
                 }
+            }
+        })
+        .detach();
+    }
+
+    fn open_time_widget_pinned(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.time_window {
+            if handle
+                .update(cx, |widget, _window, cx| {
+                    widget.set_close_on_unfocus(false);
+                    cx.notify();
+                })
+                .is_ok()
+            {
+                return;
+            }
+            self.time_window = None;
+        }
+
+        let (right_margin, flush_right) = if let Some(pos) = self.positions.get("clock") {
+            let raw = pos.right_distance - (TIME_WIDGET_WIDTH + 72.0) / 2.0;
+            (raw.max(0.0).round(), raw <= 0.0)
+        } else {
+            (24.0, false)
+        };
+        let options = crate::build_time_window_options(cx, Some(right_margin), flush_right);
+        let timer = self.timer_state.clone();
+        let world_tz = self.world_clock_tz.clone();
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| TimeWidget::new(window, cx, timer, world_tz, flush_right, false))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.time_window = Some(handle);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_time_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.time_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("clock", event);
+        let raw_right_margin = pos.right_distance - (TIME_WIDGET_WIDTH + 72.0) / 2.0;
+        let flush_right = raw_right_margin <= 0.0;
+        let right_margin = raw_right_margin.max(0.0).round();
+        let options = crate::build_time_window_options(cx, Some(right_margin), flush_right);
+        let timer = self.timer_state.clone();
+        let world_tz = self.world_clock_tz.clone();
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(move |cx| TimeWidget::new(window, cx, timer, world_tz, flush_right, true))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.time_window = Some(handle);
+                });
             }
         })
         .detach();
@@ -703,6 +875,23 @@ impl TopBar {
         let label_str: SharedString = label.into();
         if !label_str.is_empty() {
             el = el.child(label_str);
+        }
+
+        if matches!(id, "network" | "bluetooth" | "hardware" | "clock" | "exit") {
+            let pill_bounds = self.pill_bounds.clone();
+            el = el.relative().child(
+                div().absolute().inset_0().child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            if let Ok(mut map) = pill_bounds.lock() {
+                                map.insert(id, bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                ),
+            );
         }
 
         el
@@ -1234,15 +1423,48 @@ impl Render for TopBar {
         );
 
         // Right: clock
-        let clock = self
+        let clock_alerting = self.timer_alerting;
+        let clock_base = self
             .module_pill("clock", None, s.clock.clone(), 15.0, cx)
             .on_mouse_down(
                 MouseButton::Left,
+                cx.listener(|this, event, _, cx| {
+                    this.timer_alerting = false;
+                    stop_timer_sound(&this.timer_sound_child);
+                    this.toggle_time_widget(event, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
                 cx.listener(|this, event, _, _| {
+                    this.timer_alerting = false;
+                    stop_timer_sound(&this.timer_sound_child);
                     this.record_position("clock", event);
                     spawn_detached("tytimers", &[]);
                 }),
             );
+        let clock = if clock_alerting {
+            clock_base
+                .text_color(rgb(0xf38ba8))
+                .with_animation(
+                    "clock-timer-alert",
+                    Animation::new(Duration::from_millis(800)).repeat(),
+                    |el, delta| {
+                        let wave = (delta * std::f32::consts::TAU).sin().abs();
+                        let alpha = (0.18 + wave * 0.42).clamp(0.0, 1.0);
+                        let bg = gpui::Rgba {
+                            r: 0xf3 as f32 / 255.0,
+                            g: 0x8b as f32 / 255.0,
+                            b: 0xa8 as f32 / 255.0,
+                            a: alpha,
+                        };
+                        el.bg(bg)
+                    },
+                )
+                .into_any_element()
+        } else {
+            clock_base.into_any_element()
+        };
 
         // Right: exit
         let exit = self
@@ -1314,6 +1536,117 @@ impl Render for TopBar {
             .font_family("Fira Sans")
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(0xffffff))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    let x = event.position.x.as_f32();
+                    let y = event.position.y.as_f32();
+                    log_input(&format!(
+                        "mouse_down left x={x:.1} y={y:.1} known_positions={}",
+                        this.positions.len()
+                    ));
+                    this.swipe_start = Some((x, y, Instant::now()));
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                const SWIPE_THRESHOLD_PX: f32 = 10.0;
+                let x = event.position.x.as_f32();
+                let y = event.position.y.as_f32();
+                if event.pressed_button.is_some() || this.swipe_start.is_some() {
+                    log_input(&format!(
+                        "mouse_move x={x:.1} y={y:.1} pressed={:?} swipe_active={}",
+                        event.pressed_button,
+                        this.swipe_start.is_some()
+                    ));
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.swipe_start = None;
+                    return;
+                }
+                let Some((start_x, start_y, start_time)) = this.swipe_start else {
+                    return;
+                };
+                let dy = y - start_y;
+                if dy < SWIPE_THRESHOLD_PX {
+                    return;
+                }
+                this.swipe_start = None;
+                let elapsed_secs = start_time.elapsed().as_secs_f32().max(0.001);
+                let velocity = (dy / elapsed_secs).max(0.0);
+                let duration = crate::ui::swipe_open_duration(velocity);
+                crate::ui::set_next_open_duration(duration);
+
+                let candidates = ["network", "bluetooth", "hardware", "clock", "exit"];
+                let closest = {
+                    let bounds_map = this.pill_bounds.lock().ok();
+                    candidates
+                        .iter()
+                        .filter_map(|name| {
+                            let center_x = bounds_map
+                                .as_ref()
+                                .and_then(|m| m.get(name))
+                                .map(|b| b.origin.x.as_f32() + b.size.width.as_f32() / 2.0)
+                                .or_else(|| this.positions.get(*name).map(|p| p.click_x))?;
+                            Some((*name, center_x, (center_x - start_x).abs()))
+                        })
+                        .min_by(|a, b| a.2.total_cmp(&b.2))
+                };
+
+                log_input(&format!(
+                    "swipe_trigger start=({start_x:.1},{start_y:.1}) dy={dy:.1} v={velocity:.0}px/s dur={:?} closest={closest:?}",
+                    duration
+                ));
+
+                let Some((target, target_x, _)) = closest else {
+                    return;
+                };
+                let synth_event = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(target_x), px(start_y)),
+                    modifiers: event.modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                match target {
+                    "network" => {
+                        if this.wifi_window.is_none() {
+                            this.toggle_wifi_widget(&synth_event, window, cx);
+                        }
+                    }
+                    "bluetooth" => {
+                        if this.bt_window.is_none() {
+                            this.toggle_bluetooth_widget(&synth_event, window, cx);
+                        }
+                    }
+                    "hardware" => {
+                        if this.hw_window.is_none() {
+                            this.toggle_hardware_widget(&synth_event, cx);
+                        }
+                    }
+                    "clock" => {
+                        if this.time_window.is_none() {
+                            this.toggle_time_widget(&synth_event, cx);
+                        }
+                    }
+                    "exit" => {
+                        if this.control_window.is_none() {
+                            this.toggle_control_widget(&synth_event, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
+                    log_input(&format!(
+                        "mouse_up left x={:.1} y={:.1}",
+                        event.position.x.as_f32(),
+                        event.position.y.as_f32()
+                    ));
+                    this.swipe_start = None;
+                }),
+            )
             .child(left_row)
             .child(right_row)
     }

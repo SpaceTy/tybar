@@ -1,16 +1,48 @@
 pub mod control_window;
 pub mod device_row;
 pub mod hardware_window;
+pub mod time_window;
 pub mod wifi_window;
 pub mod window;
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{div, relative, Animation, AnimationExt, Div, IntoElement, ParentElement, Styled};
 
 pub const WIDGET_OPEN_DURATION: Duration = Duration::from_millis(380);
 pub const WIDGET_CLOSE_DURATION: Duration = Duration::from_millis(320);
+
+fn next_open_duration_slot() -> &'static Mutex<Option<Duration>> {
+    static SLOT: OnceLock<Mutex<Option<Duration>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Set a one-shot open animation duration for the next popup widget opened.
+pub fn set_next_open_duration(duration: Duration) {
+    if let Ok(mut slot) = next_open_duration_slot().lock() {
+        *slot = Some(duration);
+    }
+}
+
+fn take_next_open_duration() -> Duration {
+    next_open_duration_slot()
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .unwrap_or(WIDGET_OPEN_DURATION)
+}
+
+/// Map a downward swipe speed (px/s) to a clamped open animation duration.
+pub fn swipe_open_duration(velocity_px_per_sec: f32) -> Duration {
+    // Reference widget travel distance ~300px; clamp duration to feel snappy yet smooth.
+    let raw_secs = if velocity_px_per_sec > 50.0 {
+        300.0 / velocity_px_per_sec
+    } else {
+        WIDGET_OPEN_DURATION.as_secs_f32()
+    };
+    Duration::from_secs_f32(raw_secs.clamp(0.11, 0.42))
+}
 
 pub fn anim_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -65,7 +97,7 @@ pub fn wrap_widget_animation_with_corners(
     } else {
         (
             "open",
-            Animation::new(WIDGET_OPEN_DURATION).with_easing(macos_swipe_ease),
+            Animation::new(take_next_open_duration()).with_easing(macos_swipe_ease),
         )
     };
 

@@ -229,7 +229,9 @@ pub fn build_hardware_window_options(
     flush_right: bool,
 ) -> WindowOptions {
     let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::hardware_window::HARDWARE_WIDGET_WIDTH + fillet_extra);
+    let width = px(crate::ui::hardware_window::HARDWARE_WIDGET_WIDTH
+        + crate::ui::hardware_window::CPU_GRAPH_EXTRA_WIDTH
+        + fillet_extra);
     let height = px(crate::ui::hardware_window::HARDWARE_WIDGET_HEIGHT);
     let window_size = Size { width, height };
     let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
@@ -246,6 +248,76 @@ pub fn build_hardware_window_options(
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::LayerShell(LayerShellOptions {
                 namespace: "hardware-widget".to_string(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::RIGHT,
+                exclusive_zone: Some(px(0.)),
+                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
+                keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            is_movable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    } else {
+        let display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next());
+        let origin = match display {
+            Some(display) => {
+                let bounds = display.visible_bounds();
+                point(
+                    bounds.right() - width - px(right_margin),
+                    bounds.top() + px(top_margin),
+                )
+            }
+            None => point(px(right_margin), px(top_margin)),
+        };
+
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: true,
+            show: true,
+            is_resizable: false,
+            inactive_frame_interval: None,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn build_time_window_options(
+    cx: &App,
+    right_margin_override: Option<f32>,
+    flush_right: bool,
+) -> WindowOptions {
+    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
+    let width = px(crate::ui::time_window::TIME_WIDGET_WIDTH + fillet_extra);
+    let height = px(crate::ui::time_window::time_widget_height(false, 0));
+    let window_size = Size { width, height };
+    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
+    let app_id = Some("com.timewidget".to_string());
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        WindowOptions {
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: window_size,
+            })),
+            app_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: "time-widget".to_string(),
                 layer: Layer::Top,
                 anchor: Anchor::TOP | Anchor::RIGHT,
                 exclusive_zone: Some(px(0.)),
@@ -615,7 +687,15 @@ fn main() {
                         cx.open_window(options, move |window, cx| {
                             let bt = bt_for_test.clone();
                             cx.new(move |cx| {
-                                ui::window::BluetoothWidget::new(window, cx, bt, false, true, false)
+                                ui::window::BluetoothWidget::new(
+                                    window,
+                                    cx,
+                                    bt,
+                                    false,
+                                    true,
+                                    Vec::new(),
+                                    false,
+                                )
                             })
                         })
                     })
