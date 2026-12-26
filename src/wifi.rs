@@ -44,8 +44,26 @@ impl WifiService {
     }
 
     pub fn get_networks(&self) -> Vec<WifiNetwork> {
+        self.get_networks_with_rescan(false)
+    }
+
+    pub fn rescan_networks(&self) -> Vec<WifiNetwork> {
+        self.get_networks_with_rescan(true)
+    }
+
+    fn get_networks_with_rescan(&self, rescan: bool) -> Vec<WifiNetwork> {
+        let rescan_arg = if rescan { "yes" } else { "no" };
         let output = match Command::new("nmcli")
-            .args(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
+            .args([
+                "-t",
+                "-f",
+                "IN-USE,SSID,SIGNAL,SECURITY",
+                "dev",
+                "wifi",
+                "list",
+                "--rescan",
+                rescan_arg,
+            ])
             .output()
         {
             Ok(o) if o.status.success() => o,

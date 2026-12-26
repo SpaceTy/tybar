@@ -277,13 +277,6 @@ impl ControlWidget {
                     .child("Controls"),
             )
             .child(div().flex_1())
-            .child(icon_button(
-                "control-close-button",
-                "icons/close.svg",
-                |_: &ClickEvent, window, _cx| {
-                    window.remove_window();
-                },
-            ))
     }
 
     fn render_slider_row(

@@ -84,15 +84,75 @@ pub fn bluetooth_widget_height(device_count: usize, max_height: f32) -> f32 {
     (base_height + content).min(max_height).round()
 }
 
+fn measure_text_width(
+    text: &str,
+    font_size: f32,
+    font_weight: gpui::FontWeight,
+    window: &gpui::Window,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let font = gpui::Font {
+        weight: font_weight,
+        ..Default::default()
+    };
+    let run = gpui::TextRun {
+        len: text.len(),
+        font,
+        color: gpui::black().into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(text.to_string().into(), px(font_size), &[run], None);
+    f32::from(shaped.width)
+}
+
+pub fn bluetooth_widget_width(
+    devices: &[crate::bluetooth::BluetoothDevice],
+    window: &gpui::Window,
+) -> f32 {
+    const MIN_WIDTH: f32 = 160.0;
+    const MAX_WIDTH: f32 = 420.0;
+    // outer padding (16) + row padding (16) + icon (16) + gaps (16) + switch (38) + slack (2)
+    const SWITCH_ROW_CHROME: f32 = 104.0;
+    const PAIR_ROW_CHROME: f32 = 110.0;
+
+    let max_row = devices
+        .iter()
+        .map(|d| {
+            let name_w = measure_text_width(&d.name, 14.0, gpui::FontWeight::BOLD, window);
+            let addr_w = measure_text_width(
+                &d.address.to_string(),
+                12.0,
+                gpui::FontWeight::NORMAL,
+                window,
+            );
+            let chrome = if d.paired {
+                SWITCH_ROW_CHROME
+            } else {
+                PAIR_ROW_CHROME
+            };
+            chrome + name_w.max(addr_w)
+        })
+        .fold(MIN_WIDTH, f32::max);
+
+    max_row.clamp(MIN_WIDTH, MAX_WIDTH).ceil()
+}
+
 pub fn build_bluetooth_window_options(
     config: &Config,
     cx: &App,
     right_margin_override: Option<f32>,
     flush_right: bool,
     device_count: usize,
+    content_width: f32,
 ) -> WindowOptions {
     let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(config.window_width as f32 + fillet_extra);
+    let width = px(content_width + fillet_extra);
     let height = px(bluetooth_widget_height(
         device_count,
         config.window_height as f32,
@@ -319,13 +379,33 @@ pub fn wifi_widget_height(network_count: usize, max_height: f32) -> f32 {
     (base_height + content).min(max_height).round()
 }
 
+pub fn wifi_widget_width(networks: &[crate::wifi::WifiNetwork], window: &gpui::Window) -> f32 {
+    const MIN_WIDTH: f32 = 160.0;
+    const MAX_WIDTH: f32 = 420.0;
+    // outer padding (16) + row padding (16) + icon (16) + gaps (16) + switch (38) + slack (2)
+    const ROW_CHROME: f32 = 104.0;
+
+    let max_row = networks
+        .iter()
+        .map(|n| {
+            let ssid_w = measure_text_width(&n.ssid, 14.0, gpui::FontWeight::BOLD, window);
+            let subtitle = format!("{}% • {}", n.signal, n.security);
+            let subtitle_w = measure_text_width(&subtitle, 12.0, gpui::FontWeight::NORMAL, window);
+            ROW_CHROME + ssid_w.max(subtitle_w)
+        })
+        .fold(MIN_WIDTH, f32::max);
+
+    max_row.clamp(MIN_WIDTH, MAX_WIDTH).ceil()
+}
+
 pub fn build_wifi_window_options(
     config: &Config,
     cx: &App,
     left_margin: f32,
     network_count: usize,
+    content_width: f32,
 ) -> WindowOptions {
-    let width = px(config.window_width as f32 + 72.0);
+    let width = px(content_width + 72.0);
     let height = px(wifi_widget_height(
         network_count,
         config.window_height as f32,
@@ -530,6 +610,7 @@ fn main() {
                             Some(96.0),
                             false,
                             3,
+                            config_for_test.window_width as f32,
                         );
                         cx.open_window(options, move |window, cx| {
                             let bt = bt_for_test.clone();

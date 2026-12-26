@@ -322,25 +322,6 @@ impl BluetoothWidget {
             .items_center()
             .h(px(BLUETOOTH_HEADER_ROW_HEIGHT))
             .gap(px(6.))
-            .child(
-                svg()
-                    .path("icons/bluetooth.svg")
-                    .size(px(18.))
-                    .flex_none()
-                    .text_color(icon_color),
-            )
-            .when(test_mode, |element| {
-                element.child(div().text_xs().text_color(rgb(0xf39c12)).child("(Test)"))
-            })
-            .child(div().flex_1())
-            .child(icon_button(
-                "refresh-button",
-                "icons/refresh.svg",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    println!("Refresh clicked");
-                    this.refresh_devices(cx);
-                }),
-            ))
             .child(icon_button(
                 "settings-button",
                 "icons/settings.svg",
@@ -354,21 +335,40 @@ impl BluetoothWidget {
                         });
                 },
             ))
+            .child(div().flex_1())
             .child(
                 div()
-                    .id("power-toggle")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.toggle_power(cx);
-                    }))
-                    .child(render_switch(self.powered)),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        svg()
+                            .path("icons/bluetooth.svg")
+                            .size(px(18.))
+                            .flex_none()
+                            .text_color(icon_color),
+                    )
+                    .child(
+                        div()
+                            .id("power-toggle")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.toggle_power(cx);
+                            }))
+                            .child(render_switch(self.powered)),
+                    )
+                    .when(test_mode, |element| {
+                        element.child(div().text_xs().text_color(rgb(0xf39c12)).child("(Test)"))
+                    }),
             )
+            .child(div().flex_1())
             .child(icon_button(
-                "close-button",
-                "icons/close.svg",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    println!("Closing window");
-                    this.start_close(window, cx);
+                "refresh-button",
+                "icons/refresh.svg",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    println!("Refresh clicked");
+                    this.refresh_devices(cx);
                 }),
             ))
     }
@@ -439,6 +439,18 @@ impl BluetoothWidget {
 
 impl Render for BluetoothWidget {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.close_started.is_none() {
+            let fillet_extra = if self.flush_right { 36.0 } else { 72.0 };
+            let target_w = crate::bluetooth_widget_width(&self.devices, window) + fillet_extra;
+            let target_h = crate::bluetooth_widget_height(self.devices.len(), 400.0);
+            let current = window.viewport_size();
+            if (f32::from(current.width) - target_w).abs() > 0.5
+                || (f32::from(current.height) - target_h).abs() > 0.5
+            {
+                window.resize(gpui::size(px(target_w), px(target_h)));
+            }
+        }
+
         let body = div()
             .id("root")
             .flex_1()

@@ -10,6 +10,21 @@ impl AssetSource for Assets {
         let bytes: Option<&'static [u8]> = match path {
             "icons/bluetooth.svg" => Some(include_bytes!("../assets/icons/bluetooth.svg").as_slice()),
             "icons/wifi.svg" => Some(include_bytes!("../assets/icons/wifi.svg").as_slice()),
+            "icons/wifi-1.svg" => Some(include_bytes!("../assets/icons/wifi-1.svg").as_slice()),
+            "icons/wifi-2.svg" => Some(include_bytes!("../assets/icons/wifi-2.svg").as_slice()),
+            "icons/wifi-3.svg" => Some(include_bytes!("../assets/icons/wifi-3.svg").as_slice()),
+            "icons/wifi-bar-1.svg" => {
+                Some(include_bytes!("../assets/icons/wifi-bar-1.svg").as_slice())
+            }
+            "icons/wifi-bar-2.svg" => {
+                Some(include_bytes!("../assets/icons/wifi-bar-2.svg").as_slice())
+            }
+            "icons/wifi-bar-3.svg" => {
+                Some(include_bytes!("../assets/icons/wifi-bar-3.svg").as_slice())
+            }
+            "icons/wifi-bar-4.svg" => {
+                Some(include_bytes!("../assets/icons/wifi-bar-4.svg").as_slice())
+            }
             "icons/refresh.svg" => Some(include_bytes!("../assets/icons/refresh.svg").as_slice()),
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg").as_slice()),
             "icons/close.svg" => Some(include_bytes!("../assets/icons/close.svg").as_slice()),

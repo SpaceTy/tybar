@@ -180,6 +180,13 @@ impl WifiWidget {
         });
         this._subscriptions.push(activation_subscription);
 
+        if this.enabled {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| this.refresh_networks(cx));
+            })
+            .detach();
+        }
+
         this
     }
 
@@ -213,7 +220,7 @@ impl WifiWidget {
                 .background_executor()
                 .spawn(async move {
                     match service.lock() {
-                        Ok(service) => (service.get_networks(), service.is_enabled()),
+                        Ok(service) => (service.rescan_networks(), service.is_enabled()),
                         Err(_) => (Vec::new(), false),
                     }
                 })
@@ -305,21 +312,6 @@ impl WifiWidget {
             .items_center()
             .h(px(WIFI_HEADER_ROW_HEIGHT))
             .gap(px(6.))
-            .child(
-                svg()
-                    .path("icons/wifi.svg")
-                    .size(px(18.))
-                    .flex_none()
-                    .text_color(icon_color),
-            )
-            .child(div().flex_1())
-            .child(icon_button(
-                "wifi-refresh-button",
-                "icons/refresh.svg",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.refresh_networks(cx);
-                }),
-            ))
             .child(icon_button(
                 "wifi-settings-button",
                 "icons/settings.svg",
@@ -327,20 +319,36 @@ impl WifiWidget {
                     let _ = std::process::Command::new("nm-connection-editor").spawn();
                 },
             ))
+            .child(div().flex_1())
             .child(
                 div()
-                    .id("wifi-power-toggle")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.toggle_power(cx);
-                    }))
-                    .child(render_switch(self.enabled)),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        svg()
+                            .path("icons/wifi.svg")
+                            .size(px(18.))
+                            .flex_none()
+                            .text_color(icon_color),
+                    )
+                    .child(
+                        div()
+                            .id("wifi-power-toggle")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.toggle_power(cx);
+                            }))
+                            .child(render_switch(self.enabled)),
+                    ),
             )
+            .child(div().flex_1())
             .child(icon_button(
-                "wifi-close-button",
-                "icons/close.svg",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.start_close(window, cx);
+                "wifi-refresh-button",
+                "icons/refresh.svg",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.refresh_networks(cx);
                 }),
             ))
     }
@@ -410,6 +418,17 @@ impl WifiWidget {
 
 impl Render for WifiWidget {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.close_started.is_none() {
+            let target_w = crate::wifi_widget_width(&self.networks, window) + 72.0;
+            let target_h = crate::wifi_widget_height(self.networks.len(), 400.0);
+            let current = window.viewport_size();
+            if (f32::from(current.width) - target_w).abs() > 0.5
+                || (f32::from(current.height) - target_h).abs() > 0.5
+            {
+                window.resize(gpui::size(px(target_w), px(target_h)));
+            }
+        }
+
         let body = div()
             .id("wifi-root")
             .flex_1()

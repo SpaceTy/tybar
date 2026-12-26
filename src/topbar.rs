@@ -55,6 +55,7 @@ struct BarState {
     language: String,
     network: String,
     network_connected: bool,
+    network_signal: Option<u32>,
     updates: u32,
     volume_pct: u32,
     volume_muted: bool,
@@ -275,7 +276,7 @@ impl TopBar {
             let mut first = true;
             loop {
                 let poll_start = Instant::now();
-                let ((net, connected), bt_status, (pct, charging, plugged), disk_pct, power_watts) =
+                let ((net, connected, signal), bt_status, (pct, charging, plugged), disk_pct, power_watts) =
                     cx.background_executor()
                         .spawn(async move {
                             let net = read_network();
@@ -298,6 +299,7 @@ impl TopBar {
                     .update(cx, |this, cx| {
                         this.state.network = net;
                         this.state.network_connected = connected;
+                        this.state.network_signal = signal;
                         this.state.bt_status = bt_status;
                         this.state.battery_pct = pct;
                         this.state.battery_charging = charging;
@@ -357,7 +359,12 @@ impl TopBar {
         pos
     }
 
-    fn toggle_bluetooth_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn toggle_bluetooth_widget(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(handle) = self.bt_window.take() {
             if handle
                 .update(cx, |widget, window, cx| {
@@ -370,22 +377,24 @@ impl TopBar {
         }
 
         let pos = self.record_position("bluetooth", event);
-        let width = self.config.window_width as f32 + 72.0;
+        let bluetooth_service = self.bluetooth_service.clone();
+        let bt_enabled = self.config.enable_bluetooth_functionality;
+        let (powered, devices) = bluetooth_service
+            .lock()
+            .map(|service| (service.is_powered(), service.get_devices()))
+            .unwrap_or((false, Vec::new()));
+        let content_width = crate::bluetooth_widget_width(&devices, window);
+        let width = content_width + 72.0;
         let raw_right_margin = pos.right_distance - width / 2.0;
         let flush_right = raw_right_margin <= 0.0;
         let right_margin = raw_right_margin.max(0.0).round();
-        let bluetooth_service = self.bluetooth_service.clone();
-        let bt_enabled = self.config.enable_bluetooth_functionality;
-        let (powered, device_count) = bluetooth_service
-            .lock()
-            .map(|service| (service.is_powered(), service.get_devices().len()))
-            .unwrap_or((false, 0));
         let options = crate::build_bluetooth_window_options(
             &self.config,
             cx,
             Some(right_margin),
             flush_right,
-            device_count,
+            devices.len(),
+            content_width,
         );
 
         let open_task = cx.open_window(options, move |window, cx| {
@@ -446,7 +455,12 @@ impl TopBar {
         .detach();
     }
 
-    fn toggle_wifi_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn toggle_wifi_widget(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(handle) = self.wifi_window.take() {
             if handle
                 .update(cx, |widget, window, cx| {
@@ -459,11 +473,9 @@ impl TopBar {
         }
 
         let pos = self.record_position("network", event);
-        let width = self.config.window_width as f32 + 72.0;
-        let left_margin = (pos.click_x - width / 2.0).max(0.0).round();
         let wifi_service = self.wifi_service.clone();
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let service_for_fetch = wifi_service.clone();
             let (enabled, networks) = cx
                 .background_executor()
@@ -475,15 +487,19 @@ impl TopBar {
                 })
                 .await;
 
-            let open_task = this.update(cx, |this, cx| {
+            let open_task = this.update_in(cx, |this, window, cx| {
                 if this.wifi_window.is_some() {
                     return None;
                 }
+                let content_width = crate::wifi_widget_width(&networks, window);
+                let width = content_width + 72.0;
+                let left_margin = (pos.click_x - width / 2.0).max(0.0).round();
                 let options = crate::build_wifi_window_options(
                     &this.config,
                     cx,
                     left_margin,
                     networks.len(),
+                    content_width,
                 );
                 let wifi_service = wifi_service.clone();
                 Some(cx.open_window(options, move |window, cx| {
@@ -810,15 +826,60 @@ impl Render for TopBar {
 
         // Left: network
         let network = if s.network_connected {
-            self.module_pill("network", Some(("icons/wifi.svg", 0xcdd6f4)), s.network.clone(), 14.0, cx)
+            let icon_size = 19.0_f32;
+            let sig = s.network_signal.unwrap_or(100).min(100) as f32;
+            let bars: [(&'static str, f32, f32); 4] = [
+                ("icons/wifi-bar-1.svg", 0.0, 25.0),
+                ("icons/wifi-bar-2.svg", 25.0, 50.0),
+                ("icons/wifi-bar-3.svg", 50.0, 75.0),
+                ("icons/wifi-bar-4.svg", 75.0, 100.0),
+            ];
+            let mut wifi_icon_el = div()
+                .relative()
+                .size(px(icon_size))
+                .flex_none();
+            for (path, lo, hi) in bars {
+                let fill = ((sig - lo) / (hi - lo)).clamp(0.0, 1.0);
+                wifi_icon_el = wifi_icon_el
+                    .child(
+                        svg()
+                            .path(path)
+                            .size(px(icon_size))
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .text_color(rgba(0xcdd6f438)),
+                    )
+                    .when(fill > 0.0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .h(px(icon_size))
+                                .w(px(icon_size * fill))
+                                .overflow_hidden()
+                                .child(
+                                    svg()
+                                        .path(path)
+                                        .size(px(icon_size))
+                                        .flex_none()
+                                        .text_color(rgb(0xcdd6f4)),
+                                ),
+                        )
+                    });
+            }
+            self.module_pill("network", None, "", 14.0, cx)
                 .gap(px(8.))
+                .child(wifi_icon_el)
+                .child(s.network.clone())
         } else {
             self.module_pill("network", Some(("icons/wifi.svg", 0xf38ba8)), "Disconnected", 14.0, cx)
         }
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, event, _, cx| {
-                this.toggle_wifi_widget(event, cx);
+            cx.listener(|this, event, window, cx| {
+                this.toggle_wifi_widget(event, window, cx);
             }),
         )
         .on_mouse_down(
@@ -1009,8 +1070,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, cx| {
-                    this.toggle_bluetooth_widget(event, cx);
+                cx.listener(|this, event, window, cx| {
+                    this.toggle_bluetooth_widget(event, window, cx);
                 }),
             );
 
@@ -1509,13 +1570,13 @@ fn read_niri_language() -> String {
     layout_name_to_flag(name)
 }
 
-fn read_network() -> (String, bool) {
+fn read_network() -> (String, bool, Option<u32>) {
     let output = Command::new("nmcli")
         .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev"])
         .output()
         .ok();
     let Some(output) = output else {
-        return ("No nmcli".to_string(), false);
+        return ("No nmcli".to_string(), false, None);
     };
     let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
@@ -1530,19 +1591,15 @@ fn read_network() -> (String, bool) {
                         String::from_utf8_lossy(&o.stdout)
                             .lines()
                             .find_map(|l| l.strip_prefix("*:"))
-                            .map(|s| s.trim().to_string())
+                            .and_then(|s| s.trim().parse::<u32>().ok())
                     });
-                let label = match signal {
-                    Some(sig) if !sig.is_empty() => format!("{} ({}%)", parts[2], sig),
-                    _ => parts[2].to_string(),
-                };
-                return (label, true);
+                return (parts[2].to_string(), true, signal);
             } else if parts[0] == "ethernet" {
-                return (parts[2].to_string(), true);
+                return (parts[2].to_string(), true, None);
             }
         }
     }
-    ("Disconnected".to_string(), false)
+    ("Disconnected".to_string(), false, None)
 }
 
 fn read_volume() -> (u32, bool) {
