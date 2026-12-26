@@ -1,16 +1,14 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, rgb, rgba, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, Subscription, Window,
+    div, img, px, rgb, rgba, Context, FocusHandle, KeyDownEvent, MouseButton, MouseUpEvent, Render,
+    Subscription, Window,
 };
 
 use crate::launcher::{launch_application, query_applications, AppEntry, DEFAULT_QUERY_LIMIT};
-use crate::ui::{
-    finish_swipe_close, update_swipe_close_drag, wrap_widget_animation_with_corners,
-    WIDGET_CLOSE_DURATION,
-};
+use crate::ui::popup::{PopupCorners, PopupLifecycle};
 
 pub const LAUNCHER_PANEL_WIDTH: f32 = 520.0;
 pub const LAUNCHER_PADDING: f32 = 16.0;
@@ -49,18 +47,14 @@ fn pop_word(s: &mut String) {
 }
 
 pub struct LauncherWidget {
-    results: Vec<AppEntry>,
+    results: Vec<Arc<AppEntry>>,
     query: String,
     query_seq: u64,
     selected_idx: usize,
-    widget_height: f32,
     focus_handle: FocusHandle,
     cursor_visible: bool,
     last_typed: Instant,
-    mouse_down: bool,
-    swipe_start_y: Option<f32>,
-    was_active: bool,
-    close_started: Option<Instant>,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,8 +62,8 @@ impl LauncherWidget {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        results: Vec<AppEntry>,
-        widget_height: f32,
+        results: Vec<Arc<AppEntry>>,
+        _widget_height: f32,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -79,56 +73,17 @@ impl LauncherWidget {
             query: String::new(),
             query_seq: 0,
             selected_idx: 0,
-            widget_height,
             focus_handle,
             cursor_visible: true,
             last_typed: Instant::now(),
-            mouse_down: false,
-            swipe_start_y: None,
-            was_active: window.is_window_active(),
-            close_started: None,
+            popup: PopupLifecycle::new(window, PopupCorners::Both),
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-            if !this.was_active {
-                return;
-            }
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(stop) => stop,
-                        Err(_) => true,
-                    };
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         // Standard cursor blink: solid for 500ms after typing, then blink every 530ms.
         cx.spawn_in(window, async move |this, cx| loop {
@@ -137,15 +92,18 @@ impl LauncherWidget {
                 .await;
             let keep_going = this
                 .update_in(cx, |this, _, cx| {
-                    if this.close_started.is_some() {
+                    if this.popup.is_closing() {
                         return false;
                     }
-                    if this.last_typed.elapsed() >= Duration::from_millis(500) {
-                        this.cursor_visible = !this.cursor_visible;
+                    let next_visible = if this.last_typed.elapsed() >= Duration::from_millis(500) {
+                        !this.cursor_visible
                     } else {
-                        this.cursor_visible = true;
+                        true
+                    };
+                    if next_visible != this.cursor_visible {
+                        this.cursor_visible = next_visible;
+                        cx.notify();
                     }
-                    cx.notify();
                     true
                 })
                 .unwrap_or(false);
@@ -159,20 +117,7 @@ impl LauncherWidget {
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        let close_delay = WIDGET_CLOSE_DURATION + Duration::from_millis(20);
-        cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(close_delay).await;
-            let _ = cx.update(|window, _| {
-                window.remove_window();
-            });
-        })
-        .detach();
+        self.popup.start_close(window, cx);
     }
 
     fn update_query(&mut self, cx: &mut Context<Self>) {
@@ -185,9 +130,12 @@ impl LauncherWidget {
         // Redraw immediately so typing feels instant while Elephant queries in the background.
         cx.notify();
 
-        let task = cx
-            .background_executor()
-            .spawn(async move { query_applications(&query, DEFAULT_QUERY_LIMIT) });
+        let task = cx.background_executor().spawn(async move {
+            query_applications(&query, DEFAULT_QUERY_LIMIT)
+                .into_iter()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
+        });
         cx.spawn(async move |this, cx| {
             let results = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -265,8 +213,8 @@ impl LauncherWidget {
         }
     }
 
-    pub fn set_results(&mut self, results: Vec<AppEntry>, cx: &mut Context<Self>) {
-        if !self.query.is_empty() || self.close_started.is_some() {
+    pub fn set_results(&mut self, results: Vec<Arc<AppEntry>>, cx: &mut Context<Self>) {
+        if !self.query.is_empty() || self.popup.is_closing() {
             return;
         }
         self.results = results;
@@ -274,17 +222,6 @@ impl LauncherWidget {
             self.selected_idx = self.results.len().saturating_sub(1);
         }
         cx.notify();
-    }
-
-    fn finish_pointer(&mut self, end_y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
-        if let Some(start_y) = self.swipe_start_y.take() {
-            if finish_swipe_close(start_y, end_y) {
-                self.start_close(window, cx);
-            } else {
-                cx.notify();
-            }
-        }
     }
 }
 
@@ -296,13 +233,13 @@ impl Render for LauncherWidget {
         } else {
             0
         };
-        let visible_items: Vec<(usize, AppEntry)> = self
+        let visible_items: Vec<(usize, Arc<AppEntry>)> = self
             .results
             .iter()
             .enumerate()
             .skip(scroll_start)
             .take(visible_count)
-            .map(|(i, a)| (i, a.clone()))
+            .map(|(i, a)| (i, Arc::clone(a)))
             .collect();
 
         let search_text = if self.query.is_empty() {
@@ -343,10 +280,11 @@ impl Render for LauncherWidget {
                 } else {
                     rgba(0x00000000)
                 };
-                let app_to_launch = app.clone();
+                let app_to_launch = Arc::clone(&app);
                 let query_for_launch = self.query.clone();
                 let subtext = app.subtext.clone();
                 let icon_path = app.icon_path.clone();
+                let app_name = app.name.clone();
 
                 list = list.child(
                     div()
@@ -367,14 +305,10 @@ impl Render for LauncherWidget {
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                                let is_tap = this
-                                    .swipe_start_y
-                                    .map(|start_y| (start_y - event.position.y.as_f32()).abs() < 8.0)
-                                    .unwrap_or(false);
-                                if is_tap {
+                                if this.popup.is_tap(event.position.y.as_f32(), 8.0) {
                                     launch_application(&app_to_launch, &query_for_launch);
-                                    this.swipe_start_y = None;
-                                    this.mouse_down = false;
+                                    this.popup.cancel_swipe();
+                                    this.popup.set_mouse_down(false);
                                     this.start_close(window, cx);
                                 }
                             }),
@@ -403,7 +337,7 @@ impl Render for LauncherWidget {
                                         .text_size(px(13.))
                                         .text_color(rgb(0xffffff))
                                         .truncate()
-                                        .child(app.name),
+                                        .child(app_name),
                                 )
                                 .when(!subtext.is_empty(), |el| {
                                     el.child(
@@ -419,49 +353,26 @@ impl Render for LauncherWidget {
             }
         }
 
-        let panel = div()
-            .id("launcher-panel")
-            .track_focus(&self.focus_handle)
-            .w_full()
-            .h_full()
-            .p(px(LAUNCHER_PADDING))
-            .flex()
-            .flex_col()
-            .gap(px(LAUNCHER_GAP))
-            .rounded_b(px(12.))
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    this.mouse_down = true;
-                    this.swipe_start_y = Some(event.position.y.as_f32());
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                if let Some(start_y) = this.swipe_start_y {
-                    let h = window.viewport_size().height.as_f32();
-                    if update_swipe_close_drag(start_y, event.position.y.as_f32(), h) {
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
+        let panel = PopupLifecycle::attach_swipe_handlers(
+            self.popup
+                .corners
+                .apply_bottom_rounding(
+                    div()
+                        .id("launcher-panel")
+                        .track_focus(&self.focus_handle)
+                        .w_full()
+                        .h_full()
+                        .p(px(LAUNCHER_PADDING))
+                        .flex()
+                        .flex_col()
+                        .gap(px(LAUNCHER_GAP)),
+                )
+                .bg(rgba(0x000000ff))
+                .text_color(rgb(0xffffff))
+                .on_key_down(cx.listener(Self::handle_key_down)),
+            cx,
+            |w| &mut w.popup,
+        )
             .child(
                 div()
                     .w_full()
@@ -504,11 +415,9 @@ impl Render for LauncherWidget {
             )
             .child(list);
 
-        wrap_widget_animation_with_corners(
+        self.popup.wrap_panel(
             "launcher-widget",
-            self.close_started.is_some(),
             window.viewport_size().height.as_f32(),
-            false,
             panel,
         )
     }

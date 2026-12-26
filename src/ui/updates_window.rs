@@ -2,18 +2,15 @@ use std::io::{BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, rgba, svg, App, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Subscription, Window,
+    div, px, rgb, rgba, svg, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Render,
+    Subscription, Window,
 };
 
-use crate::ui::{
-    finish_swipe_close, update_swipe_close_drag, wrap_widget_animation_with_corners,
-    WIDGET_CLOSE_DURATION,
-};
+use crate::ui::popup::{header_icon_button, PopupCorners, PopupLifecycle};
 
 pub const UPDATES_WIDGET_WIDTH: f32 = 340.0;
 pub const UPDATES_WIDGET_MAX_HEIGHT: f32 = 520.0;
@@ -60,6 +57,7 @@ pub struct UpdatesState {
     pub updates: Vec<PackageUpdate>,
     pub phase: UpdatePhase,
     pub fetched: bool,
+    pub version: u64,
     prompt_tx: Option<Sender<String>>,
 }
 
@@ -69,6 +67,7 @@ impl Default for UpdatesState {
             updates: Vec::new(),
             phase: UpdatePhase::Idle,
             fetched: false,
+            version: 0,
             prompt_tx: None,
         }
     }
@@ -77,6 +76,10 @@ impl Default for UpdatesState {
 impl UpdatesState {
     pub fn needs_attention(&self) -> bool {
         matches!(self.phase, UpdatePhase::AwaitingConfirm { .. })
+    }
+
+    pub fn bump(&mut self) {
+        self.version = self.version.wrapping_add(1);
     }
 }
 
@@ -173,11 +176,7 @@ pub struct UpdatesWidget {
     password_input: String,
     hovered_index: Option<usize>,
     focus_handle: FocusHandle,
-    mouse_down: bool,
-    swipe_start: Option<(f32, Instant)>,
-    was_active: bool,
-    close_started: Option<Instant>,
-    flush_right: bool,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -186,11 +185,16 @@ impl UpdatesWidget {
         window: &mut Window,
         cx: &mut Context<Self>,
         shared_state: Arc<Mutex<UpdatesState>>,
-        flush_right: bool,
+        corners: PopupCorners,
     ) -> Self {
-        let (initial_updates, initial_phase, already_fetched) = {
+        let (initial_updates, initial_phase, already_fetched, initial_version) = {
             let guard = shared_state.lock().unwrap();
-            (guard.updates.clone(), guard.phase.clone(), guard.fetched)
+            (
+                guard.updates.clone(),
+                guard.phase.clone(),
+                guard.fetched,
+                guard.version,
+            )
         };
         let window_height = updates_widget_height(initial_updates.len());
         let focus_handle = cx.focus_handle();
@@ -203,78 +207,67 @@ impl UpdatesWidget {
             password_input: String::new(),
             hovered_index: None,
             focus_handle,
-            mouse_down: false,
-            swipe_start: None,
-            was_active: window.is_window_active(),
-            close_started: None,
-            flush_right,
+            popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
-        // Sync UI with shared background state so closing the window never loses progress
+        // Sync UI with shared background state using version checks (zero cloning when unchanged,
+        // fast 120ms cadence only during active checks/upgrades, relaxed 1s cadence while idle).
         cx.spawn(async move |this, cx| {
+            let mut last_seen_version = initial_version;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let snap = {
+                let active = {
                     let guard = shared_state.lock().unwrap();
-                    (guard.updates.clone(), guard.phase.clone())
+                    matches!(
+                        guard.phase,
+                        UpdatePhase::Checking
+                            | UpdatePhase::Updating { .. }
+                            | UpdatePhase::AwaitingConfirm { .. }
+                    )
                 };
-                let ok = this.update(cx, |this, cx| {
-                    if this.updates != snap.0 || this.phase != snap.1 {
-                        this.updates = snap.0;
-                        this.phase = snap.1;
-                        this.window_height = updates_widget_height(this.updates.len());
-                        cx.notify();
+                let interval = if active {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_secs(1)
+                };
+                cx.background_executor().timer(interval).await;
+
+                let maybe_snap = {
+                    let guard = shared_state.lock().unwrap();
+                    if guard.version != last_seen_version {
+                        last_seen_version = guard.version;
+                        Some((guard.updates.clone(), guard.phase.clone()))
+                    } else {
+                        None
                     }
-                });
-                if ok.is_err() {
+                };
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.popup.is_closing() {
+                            return false;
+                        }
+                        if let Some((updates, phase)) = maybe_snap {
+                            if this.updates != updates || this.phase != phase {
+                                this.updates = updates;
+                                this.phase = phase;
+                                this.window_height = updates_widget_height(this.updates.len());
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
                     break;
                 }
             }
         })
         .detach();
 
-        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-            if !this.was_active {
-                return;
-            }
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(stop) => stop,
-                        Err(_) => true,
-                    };
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_sub);
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         // Only kick off an initial check if we haven't fetched yet and nothing is running
         if !already_fetched && matches!(initial_phase, UpdatePhase::Idle) {
@@ -285,20 +278,7 @@ impl UpdatesWidget {
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        let close_duration = WIDGET_CLOSE_DURATION;
-        cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(close_duration).await;
-            let _ = cx.update(|window, _| {
-                window.remove_window();
-            });
-        })
-        .detach();
+        self.popup.start_close(window, cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -318,6 +298,7 @@ impl UpdatesWidget {
                 return;
             }
             guard.phase = UpdatePhase::Checking;
+            guard.bump();
         }
         cx.notify();
 
@@ -331,6 +312,7 @@ impl UpdatesWidget {
                 }
                 guard.updates = list;
                 guard.fetched = true;
+                guard.bump();
             })
             .detach();
     }
@@ -372,6 +354,7 @@ impl UpdatesWidget {
                 let _ = tx.send(if yes { "y\n".to_string() } else { "n\n".to_string() });
             }
             guard.phase = next_phase;
+            guard.bump();
         }
         cx.notify();
     }
@@ -447,6 +430,7 @@ impl UpdatesWidget {
             }
             guard.phase = initial_phase;
             guard.prompt_tx = Some(prompt_tx);
+            guard.bump();
         }
         cx.notify();
 
@@ -473,6 +457,7 @@ impl UpdatesWidget {
                             ok: false,
                             message: format!("sudo failed ({err}); use Open CLI"),
                         };
+                        guard.bump();
                         return;
                     }
                 };
@@ -492,6 +477,7 @@ impl UpdatesWidget {
                             ok: false,
                             message: "sudo authentication failed".to_string(),
                         };
+                        guard.bump();
                         return;
                     }
                     Err(err) => {
@@ -501,6 +487,7 @@ impl UpdatesWidget {
                             ok: false,
                             message: format!("sudo failed ({err}); use Open CLI"),
                         };
+                        guard.bump();
                         return;
                     }
                 }
@@ -521,6 +508,7 @@ impl UpdatesWidget {
                             ok: false,
                             message: format!("sudo failed ({err}); use Open CLI"),
                         };
+                        guard.bump();
                         return;
                     }
                 };
@@ -577,6 +565,7 @@ impl UpdatesWidget {
                                 let progress = *last_progress.lock().unwrap();
                                 let mut guard = shared.lock().unwrap();
                                 guard.phase = UpdatePhase::AwaitingConfirm { progress, prompt };
+guard.bump();
                                 current_line.clear();
                             }
                         }
@@ -616,6 +605,7 @@ impl UpdatesWidget {
                                         progress,
                                         step: trimmed.to_string(),
                                     };
+                                    guard.bump();
                                 }
                                 current_line.clear();
                             } else {
@@ -628,6 +618,7 @@ impl UpdatesWidget {
                             let progress = *last_progress.lock().unwrap();
                             let mut guard = shared.lock().unwrap();
                             guard.phase = UpdatePhase::AwaitingConfirm { progress, prompt };
+guard.bump();
                             current_line.clear();
                         }
                     }
@@ -648,6 +639,7 @@ impl UpdatesWidget {
                         };
                         guard.updates.clear();
                         guard.fetched = true;
+                        guard.bump();
                     }
                     Ok(status) => {
                         let msg = stderr_msg
@@ -656,53 +648,24 @@ impl UpdatesWidget {
                             ok: false,
                             message: msg,
                         };
+                        guard.bump();
                     }
                     Err(err) => {
                         guard.phase = UpdatePhase::Finished {
                             ok: false,
                             message: format!("Update failed: {err}"),
                         };
+                        guard.bump();
                     }
                 }
             })
             .detach();
     }
 
-    fn finish_pointer(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
-        if let Some((start_y, _)) = self.swipe_start.take() {
-            let end_y = event.position.y.as_f32();
-            if finish_swipe_close(start_y, end_y) {
-                self.start_close(window, cx);
-            } else {
-                cx.notify();
-            }
-        }
-    }
-}
-
-fn header_icon_button(
-    id: &'static str,
-    icon_path: &'static str,
-    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(28.))
-        .rounded_sm()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff1a)))
-        .active(|s| s.opacity(0.7))
-        .on_click(listener)
-        .child(svg().path(icon_path).size(px(15.)).text_color(rgb(0xffffff)))
 }
 
 impl Render for UpdatesWidget {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let closing = self.close_started.is_some();
         let count = self.updates.len();
         let real_height = window.viewport_size().height.as_f32();
         if real_height > 0.0 {
@@ -744,6 +707,7 @@ impl Render for UpdatesWidget {
                     .child(header_icon_button(
                         "updates-refresh",
                         "icons/refresh.svg",
+                        15.0,
                         cx.listener(|this, _, _, cx| {
                             this.refresh(cx);
                         }),
@@ -751,6 +715,7 @@ impl Render for UpdatesWidget {
                     .child(header_icon_button(
                         "updates-close",
                         "icons/close.svg",
+                        15.0,
                         cx.listener(|this, _, window, cx| {
                             this.start_close(window, cx);
                         }),
@@ -1153,61 +1118,36 @@ impl Render for UpdatesWidget {
             list.into_any_element()
         };
 
-        let panel = div()
-            .id("updates-widget-panel")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_key_down(event, window, cx);
-            }))
-            .w(px(UPDATES_WIDGET_WIDTH))
-            .h_full()
-            .bg(rgb(0x000000))
-            .rounded_b(px(12.))
-            .px(px(PADDING_X))
-            .pt(px(PADDING_TOP))
-            .pb(px(PADDING_BOTTOM))
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    this.mouse_down = true;
-                    this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some((start_y, _)) = this.swipe_start {
-                    if update_swipe_close_drag(start_y, event.position.y.as_f32(), this.window_height)
-                    {
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event, window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event, window, cx);
-                }),
-            )
-            .child(header)
-            .child(status_card)
-            .child(action_row)
-            .child(divider)
-            .child(list_section);
-
-        wrap_widget_animation_with_corners(
-            "updates-widget-body",
-            closing,
-            self.window_height,
-            self.flush_right,
-            panel,
+        let panel = PopupLifecycle::attach_swipe_handlers(
+            self.popup
+                .corners
+                .apply_bottom_rounding(
+                    div()
+                        .id("updates-widget-panel")
+                        .track_focus(&self.focus_handle)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            this.handle_key_down(event, window, cx);
+                        }))
+                        .w(px(UPDATES_WIDGET_WIDTH))
+                        .h_full()
+                        .bg(rgb(0x000000))
+                        .px(px(PADDING_X))
+                        .pt(px(PADDING_TOP))
+                        .pb(px(PADDING_BOTTOM))
+                        .flex()
+                        .flex_col()
+                        .gap(px(GAP)),
+                ),
+            cx,
+            |w| &mut w.popup,
         )
+        .child(header)
+        .child(status_card)
+        .child(action_row)
+        .child(divider)
+        .child(list_section);
+
+        self.popup
+            .wrap_panel("updates-widget-body", self.window_height, panel)
     }
 }

@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use gpui::prelude::*;
 use gpui::{
     div, px, rgb, rgba, svg, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -7,7 +5,7 @@ use gpui::{
 };
 
 use crate::audio::{AudioDevice, AudioService};
-use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::popup::{PopupCorners, PopupLifecycle, SliderCoalescer};
 
 pub const SOUND_WIDGET_WIDTH: f32 = 350.0;
 const SOUND_PADDING: f32 = 8.0;
@@ -53,15 +51,12 @@ pub struct SoundWidget {
     output_muted: bool,
     input_volume: f64,
     input_muted: bool,
+    output_slider: SliderCoalescer,
+    input_slider: SliderCoalescer,
     sinks: Vec<AudioDevice>,
     sources: Vec<AudioDevice>,
     dragging_slider: Option<SliderKind>,
-    mouse_down: bool,
-    swipe_start: Option<(f32, Instant)>,
-    swipe_ignore: bool,
-    was_active: bool,
-    close_started: Option<Instant>,
-    flush_right: bool,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,68 +66,28 @@ impl SoundWidget {
         cx: &mut Context<Self>,
         sinks: Vec<AudioDevice>,
         sources: Vec<AudioDevice>,
-        flush_right: bool,
+        initial_output_volume: f64,
+        initial_output_muted: bool,
+        corners: PopupCorners,
     ) -> Self {
         let mut this = Self {
-            output_volume: 0.0,
-            output_muted: false,
+            output_volume: initial_output_volume,
+            output_muted: initial_output_muted,
             input_volume: 0.0,
             input_muted: false,
+            output_slider: SliderCoalescer::new(),
+            input_slider: SliderCoalescer::new(),
             sinks,
             sources,
             dragging_slider: None,
-            mouse_down: false,
-            swipe_start: None,
-            swipe_ignore: false,
-            was_active: window.is_window_active(),
-            close_started: None,
-            flush_right,
+            popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-
-            if !this.was_active {
-                return;
-            }
-
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(should_stop) => should_stop,
-                        Err(_) => true,
-                    };
-
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         // Defer reading initial volume/mute values until after the first frame is presented.
         this.refresh_volumes(cx);
@@ -173,21 +128,7 @@ impl SoundWidget {
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(WIDGET_CLOSE_DURATION)
-                .await;
-            let _ = this.update_in(cx, |_this, window, _cx| {
-                window.remove_window();
-            });
-        })
-        .detach();
+        self.popup.start_close(window, cx);
     }
 
     fn slider_x_bounds() -> (f32, f32) {
@@ -205,23 +146,38 @@ impl SoundWidget {
 
     fn set_slider_value(&mut self, kind: SliderKind, value: f64, cx: &mut Context<Self>) {
         let clamped = value.clamp(0.0, 100.0);
-        match kind {
-            SliderKind::OutputVolume => self.output_volume = clamped,
-            SliderKind::InputVolume => self.input_volume = clamped,
-        }
+        let pct_int = clamped.round() as i32;
+        let prev_int = match kind {
+            SliderKind::OutputVolume => {
+                let prev = self.output_volume.round() as i32;
+                self.output_volume = clamped;
+                prev
+            }
+            SliderKind::InputVolume => {
+                let prev = self.input_volume.round() as i32;
+                self.input_volume = clamped;
+                prev
+            }
+        };
         cx.notify();
 
-        cx.background_executor()
-            .spawn(async move {
-                let res = match kind {
-                    SliderKind::OutputVolume => AudioService::set_sink_volume(clamped),
-                    SliderKind::InputVolume => AudioService::set_source_volume(clamped),
-                };
-                if let Err(err) = res {
-                    eprintln!("Failed to set {kind:?}: {err:#}");
-                }
-            })
-            .detach();
+        if pct_int == prev_int {
+            return;
+        }
+
+        let slider = match kind {
+            SliderKind::OutputVolume => &self.output_slider,
+            SliderKind::InputVolume => &self.input_slider,
+        };
+        slider.schedule(pct_int, cx, move |target| {
+            let res = match kind {
+                SliderKind::OutputVolume => AudioService::set_sink_volume(target as f64),
+                SliderKind::InputVolume => AudioService::set_source_volume(target as f64),
+            };
+            if let Err(err) = res {
+                eprintln!("Failed to set {kind:?}: {err:#}");
+            }
+        });
     }
 
     fn toggle_output_mute(&mut self, cx: &mut Context<Self>) {
@@ -363,7 +319,7 @@ impl SoundWidget {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
-                            this.swipe_ignore = true;
+                            this.popup.ignore_swipe();
                             match kind {
                                 SliderKind::OutputVolume => this.toggle_output_mute(cx),
                                 SliderKind::InputVolume => this.toggle_input_mute(cx),
@@ -423,7 +379,7 @@ impl SoundWidget {
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                     this.dragging_slider = Some(kind);
-                                    this.swipe_ignore = true;
+                                    this.popup.ignore_swipe();
                                     let val = Self::value_from_x(event.position.x.as_f32());
                                     this.set_slider_value(kind, val, cx);
                                 }),
@@ -502,7 +458,7 @@ impl SoundWidget {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
-                            this.swipe_ignore = true;
+                            this.popup.ignore_swipe();
                             if is_sink {
                                 this.select_sink(name.clone(), cx);
                             } else {
@@ -538,24 +494,8 @@ impl SoundWidget {
     }
 
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
         self.dragging_slider = None;
-
-        let Some((start_y, _started_at)) = self.swipe_start.take() else {
-            return;
-        };
-        let ignored = self.swipe_ignore;
-        self.swipe_ignore = false;
-
-        if ignored {
-            return;
-        }
-
-        if crate::ui::finish_swipe_close(start_y, y) {
-            self.start_close(window, cx);
-        } else {
-            cx.notify();
-        }
+        self.popup.on_pointer_up(y, window, cx);
     }
 }
 
@@ -575,27 +515,27 @@ impl Render for SoundWidget {
         let sink_count = self.sinks.len();
         let source_count = self.sources.len();
 
-        let body = div()
-            .id("sound-root")
-            .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(SOUND_GAP))
-            .p(px(SOUND_PADDING))
-            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
-            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
+        let body = self
+            .popup
+            .corners
+            .apply_bottom_rounding(
+                div()
+                    .id("sound-root")
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(SOUND_GAP))
+                    .p(px(SOUND_PADDING)),
+            )
             .bg(rgba(0x000000ff))
             .text_color(rgb(0xffffff))
             .text_sm()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.mouse_down = true;
-                    let y = event.position.y.as_f32();
-                    this.swipe_start = Some((y, Instant::now()));
-                    this.swipe_ignore = false;
+                    this.popup.on_pointer_down(event.position.y.as_f32());
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
@@ -604,18 +544,8 @@ impl Render for SoundWidget {
                     this.set_slider_value(kind, val, cx);
                     return;
                 }
-                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let Some((start_y, _)) = this.swipe_start else {
-                    return;
-                };
-                if !this.swipe_ignore {
-                    let h = window.viewport_size().height.as_f32();
-                    if crate::ui::update_swipe_close_drag(start_y, event.position.y.as_f32(), h) {
-                        cx.notify();
-                    }
-                }
+                let h = window.viewport_size().height.as_f32();
+                this.popup.on_pointer_move(event, h, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -668,11 +598,9 @@ impl Render for SoundWidget {
                     ))
             });
 
-        wrap_widget_animation_with_corners(
+        self.popup.wrap_panel(
             "sound-widget",
-            self.close_started.is_some(),
             sound_widget_height(sink_count, source_count),
-            self.flush_right,
             body,
         )
     }

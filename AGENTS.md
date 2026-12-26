@@ -1,43 +1,33 @@
 # AGENTS.md
 
-## Smooth popup widget close animations
+## Popup widget architecture (single source of truth)
 
-When building or updating dropdown/popup widgets (Bluetooth, Wi-Fi, Control, Hardware, Tray, etc.), follow the pattern from commit `11e80ee` (`Exact Bluetooth widget height and smooth cubic ease-in-out close`) so open/close animations stay smooth without hitching or sliding empty space:
+All popup widgets share one tested implementation in [popup.rs](src/ui/popup.rs) and [mod.rs](src/ui/mod.rs). **Do not duplicate** unfocus-close listeners, `start_close`, swipe-up pointer state, `WindowOptions`, or timer-based animations inside individual widgets:
 
-1. **Use cubic ease-in-out (`close_ease`) for closing** — defined in [mod.rs](src/ui/mod.rs):
-   ```rust
-   pub fn close_ease(t: f32) -> f32 {
-       let t = t.clamp(0.0, 1.0);
-       if t < 0.5 {
-           4.0 * t * t * t
-       } else {
-           1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-       }
-   }
-   ```
-   The slow start hides any compositor focus-switch hitch on the first frames, and the slow end settles cleanly. Use `WIDGET_CLOSE_DURATION` and `wrap_widget_animation_with_corners(...)`.
+1. **Window creation (`build_popup_window_options`)** — build every popup's `WindowOptions` via `PopupWindowSpec` + `build_popup_window_options` in [popup.rs](src/ui/popup.rs).
+   - It automatically sets `WindowBackgroundAppearance::Transparent`, adds exact fillet width (`PopupCorners::extra_width()`), configures Wayland LayerShell + X11 fallback positioning, and disables GPUI frame-rate throttling (`inactive_frame_interval: None`, `low_power_frame_interval: None`, `thermal_frame_interval: None`) so animations stay locked to 120 FPS.
+   - Use `right_aligned_placement(...)` / `left_aligned_placement(...)` to compute `(margin, PopupCorners)` instead of hand-coding `72.0` / `36.0` fillet math.
+   - Always pass `PopupCorners` (`Both`, `FlushLeft`, `FlushRight`) rather than raw `flush_left`/`flush_right` booleans, and call `self.popup.corners.apply_bottom_rounding(...)` on the panel body so left-anchored and right-anchored widgets never hide the wrong corner fillet.
 
-2. **Size the layer-shell window to the exact content height** — avoid oversizing popup windows to a fixed `max_height`.
-   - Give every section a shared, explicit height constant (e.g. `PADDING`, `HEADER_ROW_HEIGHT`, `GAP`, `DIVIDER_HEIGHT`, `EMPTY_HEIGHT`, `ROW_HEIGHT`).
-   - Compute `base_height + content_height`, clamped to `max_height` and `.round()`ed, when building `WindowOptions` (see `bluetooth_widget_height` in [main.rs](src/main.rs)).
-   - For list widgets, fetch the initial item count before opening the window so the first frame is already the right height (see `toggle_bluetooth_widget` in [topbar.rs](src/topbar.rs)).
-   - Use fixed `.h(px(ROW_HEIGHT))` on rows instead of vertical padding so rendered height matches the formula exactly.
-   - Keep `h_full()` on the root panel and animate the panel + concave corner fillets together via `wrap_widget_animation_with_corners`.
+2. **Lifecycle, auto-close, swipe-up, and animations (`PopupLifecycle`)** — store a `popup: PopupLifecycle` field on every popup widget:
+   - Auto-close on unfocus: `PopupLifecycle::observe_activation(window, cx, |w| &mut w.popup)` (handles `was_active`, `close_on_unfocus`, and the `mouse_down` grace period).
+   - Closing animation: delegate `start_close` to `self.popup.start_close(window, cx)` (uses `WIDGET_CLOSE_DURATION` + cubic ease-in-out `close_ease`).
+   - Swipe-up to close: use `PopupLifecycle::attach_swipe_handlers(panel, cx, |w| &mut w.popup)` so `on_mouse_down`, `on_mouse_move` (with `mouse_down` + `pressed_button` + `swipe_ignore` guards), `on_mouse_up`, and `on_mouse_up_out` are always wired identically. For widgets with internal drags (sliders, dials), call `popup.on_pointer_down` / `popup.ignore_swipe` / `popup.on_pointer_move` / `popup.on_pointer_up`.
+   - Panel wrapping: finish `render()` with `self.popup.wrap_panel(id, height, body)` which wraps `wrap_widget_animation_with_popup_corners(...)`.
 
-## Shared swipe gesture & animation helpers
+3. **Topbar swipe-down registration (`PopupKind`)** — when adding a new popup widget in [topbar.rs](src/topbar.rs):
+   - Add a variant to `enum PopupKind` and `PopupKind::ALL`. The compiler enforces exhaustive wiring in `notify_swipe_widget`, `close_swipe_widget`, and `open_swipe_widget`.
+   - Use `module_pill` (which calls `track_pill_bounds` automatically via `PopupKind::from_id`) or call `track_pill_bounds(PopupKind::..., self.pill_bounds.clone())` for custom pill layouts.
+   - Keep `window.on_mouse_event` handlers filtered to `DispatchPhase::Bubble` so drags don't double-fire.
 
-Use `BluetoothWidget` in [window.rs](src/ui/window.rs) as the reference implementation for popup widget animations and touch/drag gestures. Share logic via [mod.rs](src/ui/mod.rs) instead of duplicating swipe state or animation math across widgets:
+4. **Vsync-locked 120 FPS custom animations & smooth controls:**
+   - Never drive UI animations with `timer(Duration::from_millis(16))` or `timer(Duration::from_millis(8))`. Use `ResizeAnimator` (for window resizes) or `ProgressAnimator` (for `0.0..=1.0` transitions) in [popup.rs](src/ui/popup.rs), which tick via `window.on_next_frame(...)` locked to Wayland `wl_surface.frame`.
+   - Use `SliderCoalescer` in [popup.rs](src/ui/popup.rs) for any subprocess-backed slider so high-rate pointer drags stay at 120 FPS without spawning subprocess storms.
+   - Never block the UI thread when opening popups: fetch D-Bus/CLI data on `cx.background_executor()` before calling `cx.open_window(...)` so the first frame has exact dimensions without stuttering.
 
-- **1:1 finger-position tracking:** Drive open/close progress via `set_swipe_drag_y(Some(y))` during drag and `set_swipe_drag_y(None)` on release so `wrap_widget_animation_with_corners` handles:
-  - `SwipeState::Dragging(y)` — locks panel and concave corner fillets directly to `y / h`.
-  - `SwipeState::Settling { last_y }` — settles smoothly from `last_y / h` to `1.0` (never teleporting to `0.0`).
-  - `SwipeState::Settled` — renders statically at `1.0` until `closing` starts so re-renders never replay the open animation.
-  - `SwipeState::Closing(ratio)` — preserves the release ratio across every frame of the close animation and scales `WIDGET_CLOSE_DURATION` proportionally.
-- **Swipe-up to close:** Always handle both `on_mouse_up` and `on_mouse_up_out` using `finish_pointer(...)` (since dragging past `y < 0` fires `on_mouse_up_out`). Close when dragged up `>= 80px`; otherwise call `set_swipe_drag_y(None)` and `cx.notify()` so the widget never freezes mid-drag.
-- **Topbar swipe-down:** Track real widget pill bounds with `gpui::canvas` inside `module_pill` (never rely on click-recorded positions), and use window-level `window.on_mouse_event` so drags continue tracking past the 28px bar height.
+## Exact sizing — measure real sizes, never estimate
 
-## Use real sizes, never estimate
-
-When sizing popup windows or UI elements, do not estimate dimensions with heuristics like `chars * px_per_char`. Measure real sizes from GPUI:
-- For text widths, pass `&Window` and use `window.text_system().shape_line(...)` with the actual font size and weight (see `measure_text_width`, `bluetooth_widget_width`, and `wifi_widget_width` in [main.rs](src/main.rs)).
-- For chrome (padding, gaps, icons, controls), derive totals from the actual layout constants used in rendering.
+Size every layer-shell popup window to its exact content height and measured width:
+- Give every section a shared, explicit height constant (`PADDING`, `HEADER_ROW_HEIGHT`, `GAP`, `DIVIDER_HEIGHT`, `EMPTY_HEIGHT`, `ROW_HEIGHT`) and use fixed `.h(px(ROW_HEIGHT))` on rows.
+- For list widgets, fetch the initial item list in the background before opening the window so the first frame is already the right height.
+- Do not estimate text widths (`chars * px_per_char`). Measure real sizes with `window.text_system().shape_line(...)` (see `measure_text_width`, `bluetooth_widget_width`, and `wifi_widget_width` in [main.rs](src/main.rs)) and cache the result so `render()` does not re-shape text every frame.

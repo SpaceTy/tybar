@@ -1,7 +1,7 @@
 use std::f32::consts::PI;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -10,7 +10,7 @@ use gpui::{
     Render, Subscription, Window,
 };
 
-use crate::ui::{close_ease, macos_swipe_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::popup::{PopupCorners, PopupLifecycle, ProgressAnimator};
 
 const PICKER_OPEN_DURATION: Duration = Duration::from_millis(260);
 const PICKER_CLOSE_DURATION: Duration = Duration::from_millis(220);
@@ -133,33 +133,15 @@ pub fn region_label(tz: &str) -> String {
     tz.rsplit('/').next().unwrap_or(tz).replace('_', " ")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldClockReading {
     pub time: String,
     pub meta: String,
 }
 
 pub fn read_world_clock(tz: &str) -> WorldClockReading {
-    let output = Command::new("date")
-        .env("TZ", tz)
-        .arg("+%H:%M\t%a %d · %Z")
-        .output();
-    if let Ok(out) = output {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let trimmed = text.trim();
-            if let Some((time, meta)) = trimmed.split_once('\t') {
-                return WorldClockReading {
-                    time: time.to_string(),
-                    meta: meta.to_string(),
-                };
-            }
-        }
-    }
-    WorldClockReading {
-        time: "--:--".to_string(),
-        meta: tz.to_string(),
-    }
+    let (time, meta) = crate::sysmon::read_world_clock(tz);
+    WorldClockReading { time, meta }
 }
 
 #[allow(dead_code)]
@@ -298,8 +280,8 @@ pub struct TimeWidget {
     world_tz: Arc<Mutex<String>>,
     world_reading: WorldClockReading,
     picker_open: bool,
-    picker_progress: f32,
-    picker_anim_gen: u64,
+    picker_anim: ProgressAnimator,
+    last_requested_height: f32,
     search_query: String,
     search_focused: bool,
     cursor_visible: bool,
@@ -310,12 +292,7 @@ pub struct TimeWidget {
     dial_dragging: bool,
     dial_last_angle: f32,
     dial_accum_secs: f32,
-    mouse_down: bool,
-    swipe_start: Option<(f32, Instant)>,
-    was_active: bool,
-    close_on_unfocus: bool,
-    close_started: Option<Instant>,
-    flush_right: bool,
+    popup: PopupLifecycle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -326,7 +303,7 @@ impl TimeWidget {
         cx: &mut Context<Self>,
         timer: Arc<Mutex<TimerState>>,
         world_tz: Arc<Mutex<String>>,
-        flush_right: bool,
+        corners: PopupCorners,
         close_on_unfocus: bool,
     ) -> Self {
         let tz = world_tz
@@ -341,8 +318,8 @@ impl TimeWidget {
             world_tz,
             world_reading,
             picker_open: false,
-            picker_progress: 0.0,
-            picker_anim_gen: 0,
+            picker_anim: ProgressAnimator::new(0.0),
+            last_requested_height: time_widget_height(false, 0),
             search_query: String::new(),
             search_focused: false,
             cursor_visible: false,
@@ -353,81 +330,45 @@ impl TimeWidget {
             dial_dragging: false,
             dial_last_angle: 0.0,
             dial_accum_secs: 0.0,
-            mouse_down: false,
-            swipe_start: None,
-            was_active: window.is_window_active(),
-            close_on_unfocus,
-            close_started: None,
-            flush_right,
+            popup: PopupLifecycle::new(window, corners).with_close_on_unfocus(close_on_unfocus),
             focus_handle,
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-            if !this.was_active || !this.close_on_unfocus {
-                return;
-            }
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(stop) => stop,
-                        Err(_) => true,
-                    };
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
-
-        // Live 1s refresh for timer display and world clock
+        // Live 1s refresh: ZERO subprocesses, and only redraws when the timer is
+        // actively running or the world clock minute actually changed.
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(1))
                 .await;
-            let tz_opt = this
-                .update(cx, |this, _cx| {
-                    this.world_tz.lock().ok().map(|s| s.clone())
-                })
-                .ok()
-                .flatten();
-            let Some(tz) = tz_opt else {
-                break;
-            };
-            let reading = cx
-                .background_executor()
-                .spawn(async move { read_world_clock(&tz) })
-                .await;
-            if this
+            let keep_going = this
                 .update(cx, |this, cx| {
-                    this.world_reading = reading;
-                    cx.notify();
+                    if this.popup.is_closing() {
+                        return false;
+                    }
+                    let timer_running = this.timer.lock().map(|t| t.running).unwrap_or(false);
+                    let tz = this
+                        .world_tz
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_else(|_| "America/New_York".to_string());
+                    let reading = read_world_clock(&tz);
+                    let clock_changed = reading != this.world_reading;
+                    if clock_changed {
+                        this.world_reading = reading;
+                    }
+                    if timer_running || clock_changed {
+                        cx.notify();
+                    }
+                    true
                 })
-                .is_err()
-            {
+                .unwrap_or(false);
+            if !keep_going {
                 break;
             }
         })
@@ -437,98 +378,53 @@ impl TimeWidget {
     }
 
     pub fn set_close_on_unfocus(&mut self, value: bool) {
-        self.close_on_unfocus = value;
+        self.popup.set_close_on_unfocus(value);
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
+        self.popup.start_close(window, cx);
+    }
 
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(WIDGET_CLOSE_DURATION)
-                .await;
-            let _ = this.update_in(cx, |_this, window, _cx| {
-                window.remove_window();
-            });
-        })
-        .detach();
+    fn current_height_for_rows(&self, rows: usize) -> f32 {
+        let base = time_widget_height(false, 0);
+        let progress = self.picker_anim.value();
+        if progress <= 0.0 {
+            return base;
+        }
+        let expanded = time_widget_height(true, rows);
+        (base + (expanded - base) * progress).round()
     }
 
     fn current_height(&self) -> f32 {
         let rows = filtered_regions(&self.search_query).len();
-        let base = time_widget_height(false, 0);
-        if self.picker_progress <= 0.0 {
-            return base;
-        }
-        let expanded = time_widget_height(true, rows);
-        (base + (expanded - base) * self.picker_progress).round()
+        self.current_height_for_rows(rows)
     }
 
-    fn resize_to_content(&self, window: &mut Window) {
-        let fillet_extra = if self.flush_right { 36.0 } else { 72.0 };
-        window.resize(size(
-            px(TIME_WIDGET_WIDTH + fillet_extra),
-            px(self.current_height()),
-        ));
+    fn resize_to_height(&mut self, height: f32, window: &mut Window) {
+        if (height - self.last_requested_height).abs() > 0.5 {
+            self.last_requested_height = height;
+            let fillet_extra = self.popup.corners.extra_width();
+            window.resize(size(px(TIME_WIDGET_WIDTH + fillet_extra), px(height)));
+        }
+    }
+
+    fn resize_to_content(&mut self, window: &mut Window) {
+        let h = self.current_height();
+        self.resize_to_height(h, window);
     }
 
     fn animate_picker_to(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let target = if open { 1.0 } else { 0.0 };
-        let start = self.picker_progress;
-        self.picker_anim_gen = self.picker_anim_gen.wrapping_add(1);
-        let gen = self.picker_anim_gen;
-        if (target - start).abs() < 0.001 {
-            self.picker_progress = target;
-            self.resize_to_content(window);
-            cx.notify();
-            return;
-        }
         let duration = if open {
             PICKER_OPEN_DURATION
         } else {
             PICKER_CLOSE_DURATION
         };
-        let started = Instant::now();
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let done = match this.update_in(cx, |this, window, cx| {
-                    if this.picker_anim_gen != gen {
-                        return true;
-                    }
-                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
-                    let eased = if open {
-                        macos_swipe_ease(t)
-                    } else {
-                        close_ease(t)
-                    };
-                    this.picker_progress = start + (target - start) * eased;
-                    this.resize_to_content(window);
-                    cx.notify();
-                    if t >= 1.0 {
-                        this.picker_progress = target;
-                        this.resize_to_content(window);
-                        cx.notify();
-                        true
-                    } else {
-                        false
-                    }
-                }) {
-                    Ok(done) => done,
-                    Err(_) => true,
-                };
-                if done {
-                    break;
-                }
-            }
-        })
-        .detach();
+        self.picker_anim
+            .animate_to(target, duration, open, window, cx);
+        if !self.picker_anim.is_animating() {
+            self.resize_to_content(window);
+        }
     }
 
     fn start_cursor_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -597,9 +493,14 @@ impl TimeWidget {
         self.unfocus_search(cx);
         self.animate_picker_to(false, window, cx);
 
-        let mut cfg = crate::config::Config::load();
-        cfg.world_clock_tz = tz.to_string();
-        let _ = cfg.save();
+        let tz_owned = tz.to_string();
+        cx.background_executor()
+            .spawn(async move {
+                let mut cfg = crate::config::Config::load();
+                cfg.world_clock_tz = tz_owned;
+                let _ = cfg.save();
+            })
+            .detach();
 
         cx.notify();
     }
@@ -699,26 +600,30 @@ impl TimeWidget {
     }
 
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
         let was_dial_dragging = self.dial_dragging;
         self.dial_dragging = false;
-        let Some((start_y, _started_at)) = self.swipe_start.take() else {
-            return;
-        };
         if was_dial_dragging {
+            self.popup.set_mouse_down(false);
+            self.popup.cancel_swipe();
             crate::ui::set_swipe_drag_y(None);
             return;
         }
-        if crate::ui::finish_swipe_close(start_y, y) {
-            self.start_close(window, cx);
-        } else {
-            cx.notify();
-        }
+        self.popup.on_pointer_up(y, window, cx);
     }
 }
 
 impl Render for TimeWidget {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let all_matches = filtered_regions(&self.search_query);
+        let match_count = all_matches.len();
+
+        if self.picker_anim.tick(window, cx).is_some() {
+            let h = self.current_height_for_rows(match_count);
+            self.resize_to_height(h, window);
+        }
+
+        let picker_progress = self.picker_anim.value();
+        let current_height = self.current_height_for_rows(match_count);
         let timer_snapshot = self
             .timer
             .lock()
@@ -764,8 +669,8 @@ impl Render for TimeWidget {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    this.mouse_down = true;
-                    this.swipe_start = None;
+                    this.popup.set_mouse_down(true);
+                    this.popup.cancel_swipe();
                     this.start_dial_drag(event.position, cx);
                     cx.stop_propagation();
                 }),
@@ -783,31 +688,35 @@ impl Render for TimeWidget {
                         // Base track
                         draw_arc(center, radius, -PI / 2.0, 2.0 * PI, 7.0, rgba(0xffffff1a), window);
 
-                        // Minute tick marks (15 ticks per rotation)
+                        // Minute tick marks (15 ticks per rotation, batched into 2 paths)
+                        let mut major_ticks = PathBuilder::stroke(px(1.5));
+                        let mut minor_ticks = PathBuilder::stroke(px(1.0));
                         for i in 0..15 {
                             let angle = -PI / 2.0 + (i as f32 / 15.0) * 2.0 * PI;
                             let is_major = i % 5 == 0;
                             let inner = radius - if is_major { 11.0 } else { 8.0 };
                             let outer = radius - 5.5;
-                            let mut builder = PathBuilder::stroke(px(if is_major { 1.5 } else { 1.0 }));
-                            builder.move_to(point(
+                            let p0 = point(
                                 center.x + px(inner * angle.cos()),
                                 center.y + px(inner * angle.sin()),
-                            ));
-                            builder.line_to(point(
+                            );
+                            let p1 = point(
                                 center.x + px(outer * angle.cos()),
                                 center.y + px(outer * angle.sin()),
-                            ));
-                            if let Ok(path) = builder.build() {
-                                window.paint_path(
-                                    path,
-                                    if is_major {
-                                        rgba(0xffffff66)
-                                    } else {
-                                        rgba(0xffffff28)
-                                    },
-                                );
-                            }
+                            );
+                            let b = if is_major {
+                                &mut major_ticks
+                            } else {
+                                &mut minor_ticks
+                            };
+                            b.move_to(p0);
+                            b.line_to(p1);
+                        }
+                        if let Ok(path) = minor_ticks.build() {
+                            window.paint_path(path, rgba(0xffffff28));
+                        }
+                        if let Ok(path) = major_ticks.build() {
+                            window.paint_path(path, rgba(0xffffff66));
                         }
 
                         // Completed rotation ring underneath when >= 15m
@@ -1038,7 +947,7 @@ impl Render for TimeWidget {
                     .child(self.world_reading.time.clone()),
             );
 
-        let matches: Vec<(&'static str, &'static str)> = filtered_regions(&self.search_query)
+        let matches: Vec<(&'static str, &'static str)> = all_matches
             .into_iter()
             .take(TIME_PICKER_MAX_ROWS)
             .collect();
@@ -1060,10 +969,10 @@ impl Render for TimeWidget {
         let picker_full_height = TIME_PICKER_SEARCH_HEIGHT + TIME_GAP + picker_rows_height;
         let picker_section = div()
             .w_full()
-            .h(px((picker_full_height * self.picker_progress).max(0.0)))
+            .h(px((picker_full_height * picker_progress).max(0.0)))
             .flex_shrink_0()
             .overflow_hidden()
-            .opacity(self.picker_progress)
+            .opacity(picker_progress)
             .flex()
             .flex_col()
             .gap(px(TIME_GAP))
@@ -1090,8 +999,8 @@ impl Render for TimeWidget {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event: &MouseDownEvent, window, cx| {
-                            this.mouse_down = true;
-                            this.swipe_start = None;
+                            this.popup.set_mouse_down(true);
+                            this.popup.cancel_swipe();
                             this.focus_search(window, cx);
                             cx.stop_propagation();
                         }),
@@ -1187,19 +1096,22 @@ impl Render for TimeWidget {
                     })),
             );
 
-        let body = div()
-            .id("time-widget-root")
-            .track_focus(&self.focus_handle)
-            .w_full()
-            .h_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .justify_start()
-            .gap(px(TIME_GAP))
-            .p(px(TIME_PADDING))
-            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
-            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
+        let body = self
+            .popup
+            .corners
+            .apply_bottom_rounding(
+                div()
+                    .id("time-widget-root")
+                    .track_focus(&self.focus_handle)
+                    .w_full()
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_start()
+                    .gap(px(TIME_GAP))
+                    .p(px(TIME_PADDING)),
+            )
             .bg(rgba(0x000000ff))
             .text_color(rgb(0xffffff))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1208,8 +1120,7 @@ impl Render for TimeWidget {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    this.mouse_down = true;
-                    this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
+                    this.popup.on_pointer_down(event.position.y.as_f32());
                     this.unfocus_search(cx);
                 }),
             )
@@ -1218,16 +1129,8 @@ impl Render for TimeWidget {
                     this.update_dial_drag(event.position, cx);
                     return;
                 }
-                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let Some((start_y, _)) = this.swipe_start else {
-                    return;
-                };
                 let h = window.viewport_size().height.as_f32();
-                if crate::ui::update_swipe_close_drag(start_y, event.position.y.as_f32(), h) {
-                    cx.notify();
-                }
+                this.popup.on_pointer_move(event, h, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1251,14 +1154,10 @@ impl Render for TimeWidget {
             )
             .child(world_header.flex_shrink_0())
             .child(world_display.flex_shrink_0())
-            .when(self.picker_open || self.picker_progress > 0.001, |el| el.child(picker_section));
+            .when(self.picker_open || picker_progress > 0.001, |el| {
+                el.child(picker_section)
+            });
 
-        wrap_widget_animation_with_corners(
-            "time-widget",
-            self.close_started.is_some(),
-            self.current_height(),
-            self.flush_right,
-            body,
-        )
+        self.popup.wrap_panel("time-widget", current_height, body)
     }
 }

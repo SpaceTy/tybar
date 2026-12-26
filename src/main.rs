@@ -6,6 +6,7 @@ mod brightness;
 mod config;
 mod language;
 mod launcher;
+mod sysmon;
 mod topbar;
 mod tray;
 mod ui;
@@ -14,17 +15,16 @@ mod wifi;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use gpui::{
-    layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
-    point, px, App, AppContext, Bounds, Size, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions,
-};
+use gpui::{layer_shell::Layer, px, App, AppContext, WindowOptions};
 use gpui_platform::application;
 
 use crate::assets::Assets;
 use crate::bluetooth::BluetoothService;
 use crate::config::Config;
 use crate::tray::TrayService;
+use crate::ui::popup::{
+    build_popup_window_options, PopupCorners, PopupHorizontal, PopupWindowSpec,
+};
 
 const MIN_EDGE_MARGIN: f32 = 24.0;
 const RIGHT_MARGIN_RATIO: f32 = 0.10;
@@ -45,26 +45,23 @@ fn parse_right_margin_arg() -> Option<f32> {
     None
 }
 
-fn compute_margins(cx: &App, right_margin_override: Option<f32>) -> (f32, f32) {
-    let top_margin = 0.0;
+fn default_right_margin(cx: &App, right_margin_override: Option<f32>) -> f32 {
     if let Some(right_margin) = right_margin_override {
-        return (top_margin, right_margin);
+        return right_margin;
     }
 
     let display = cx
         .primary_display()
         .or_else(|| cx.displays().into_iter().next());
 
-    let right_margin = display
+    display
         .map(|display| {
             let bounds = display.bounds();
             (bounds.size.width.as_f32() * RIGHT_MARGIN_RATIO)
                 .round()
                 .max(MIN_EDGE_MARGIN)
         })
-        .unwrap_or(96.0);
-
-    (top_margin, right_margin)
+        .unwrap_or(96.0)
 }
 
 pub fn bluetooth_widget_height(device_count: usize, max_height: f32) -> f32 {
@@ -150,655 +147,213 @@ pub fn build_bluetooth_window_options(
     config: &Config,
     cx: &App,
     right_margin_override: Option<f32>,
-    flush_right: bool,
+    corners: PopupCorners,
     device_count: usize,
     content_width: f32,
 ) -> WindowOptions {
-    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(content_width + fillet_extra);
-    let height = px(bluetooth_widget_height(
-        device_count,
-        config.window_height as f32,
-    ));
-    let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.bluewidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "bluetooth-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::RIGHT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "bluetooth-widget",
+            app_id: "com.bluewidget",
+            content_width,
+            height: bluetooth_widget_height(device_count, config.window_height as f32),
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
             is_resizable: true,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        eprintln!(
-            "gpui-layer-shell is not available without Wayland; using a regular window positioned top-right"
-        );
-
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(
-                    bounds.right() - width - px(right_margin),
-                    bounds.top() + px(top_margin),
-                )
-            }
-            None => point(px(right_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: true,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 pub fn build_launcher_window_options(cx: &App, item_count: usize) -> (WindowOptions, f32) {
-    let fillet_extra = 72.0; // left + right 36px concave corners
-    let width = px(crate::ui::launcher_window::LAUNCHER_PANEL_WIDTH + fillet_extra);
     let max_height = cx
         .primary_display()
         .map(|d| (d.bounds().size.height.as_f32() - 64.0).max(200.0))
         .unwrap_or(520.0);
-    let height_f32 = crate::ui::launcher_window::launcher_widget_height(item_count, max_height);
-    let height = px(height_f32);
-    let window_size = Size { width, height };
-    let app_id = Some("com.launcherwidget".to_string());
-
-    let options = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "launcher-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(0.), px(0.), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    let height = crate::ui::launcher_window::launcher_widget_height(item_count, max_height);
+    let options = build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "launcher-widget",
+            app_id: "com.launcherwidget",
+            content_width: crate::ui::launcher_window::LAUNCHER_PANEL_WIDTH,
+            height,
+            corners: PopupCorners::Both,
+            horizontal: PopupHorizontal::Center,
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = if let Some(display) = display {
-            let bounds = display.bounds();
-            point(
-                bounds.origin.x + (bounds.size.width - width) / 2.0,
-                bounds.origin.y + px(36.0),
-            )
-        } else {
-            point(px(100.), px(36.0))
-        };
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    };
-
-    (options, height_f32)
+        },
+    );
+    (options, height)
 }
 
 pub fn build_language_window_options(
     cx: &App,
     left_margin: f32,
-    flush_left: bool,
+    corners: PopupCorners,
     layout_count: usize,
 ) -> (WindowOptions, f32) {
-    let fillet_extra = if flush_left { 36.0 } else { 72.0 };
-    let width = px(crate::ui::language_window::language_widget_width(layout_count) + fillet_extra);
     let max_height = cx
         .primary_display()
         .map(|d| (d.bounds().size.height.as_f32() - 48.0).max(160.0))
         .unwrap_or(500.0);
-    let height_f32 = crate::ui::language_window::language_widget_height(layout_count, max_height);
-    let height = px(height_f32);
-    let window_size = Size { width, height };
-    let app_id = Some("com.languagewidget".to_string());
-
-    let options = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "language-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::LEFT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(0.), px(0.), px(0.), px(left_margin.max(0.0)))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    let height = crate::ui::language_window::language_widget_height(layout_count, max_height);
+    let options = build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "language-widget",
+            app_id: "com.languagewidget",
+            content_width: crate::ui::language_window::language_widget_width(layout_count),
+            height,
+            corners,
+            horizontal: PopupHorizontal::Left {
+                margin: left_margin.max(0.0),
+            },
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = if let Some(display) = display {
-            let bounds = display.bounds();
-            point(
-                bounds.origin.x + px(left_margin.max(0.0)),
-                bounds.origin.y + px(36.0),
-            )
-        } else {
-            point(px(left_margin.max(0.0)), px(36.0))
-        };
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: true,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    };
-
-    (options, height_f32)
+        },
+    );
+    (options, height)
 }
 
 pub fn build_battery_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
-    flush_right: bool,
+    corners: PopupCorners,
 ) -> WindowOptions {
-    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::battery_window::BATTERY_WIDGET_WIDTH + fillet_extra);
-    let height = px(crate::ui::battery_window::BATTERY_WIDGET_HEIGHT.round());
-    let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.batterywidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "battery-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::RIGHT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "battery-widget",
+            app_id: "com.batterywidget",
+            content_width: crate::ui::battery_window::BATTERY_WIDGET_WIDTH,
+            height: crate::ui::battery_window::BATTERY_WIDGET_HEIGHT,
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(
-                    bounds.right() - width - px(right_margin),
-                    bounds.top() + px(top_margin),
-                )
-            }
-            None => point(px(right_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 pub fn build_hardware_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
-    flush_right: bool,
+    corners: PopupCorners,
 ) -> WindowOptions {
-    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::hardware_window::HARDWARE_WIDGET_WIDTH
-        + crate::ui::hardware_window::CPU_GRAPH_EXTRA_WIDTH
-        + fillet_extra);
-    let height = px(crate::ui::hardware_window::HARDWARE_WIDGET_HEIGHT);
-    let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.hardwarewidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "hardware-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::RIGHT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "hardware-widget",
+            app_id: "com.hardwarewidget",
+            content_width: crate::ui::hardware_window::HARDWARE_WIDGET_WIDTH
+                + crate::ui::hardware_window::CPU_GRAPH_EXTRA_WIDTH,
+            height: crate::ui::hardware_window::HARDWARE_WIDGET_HEIGHT,
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(
-                    bounds.right() - width - px(right_margin),
-                    bounds.top() + px(top_margin),
-                )
-            }
-            None => point(px(right_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 pub fn build_time_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
-    flush_right: bool,
+    corners: PopupCorners,
 ) -> WindowOptions {
-    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::time_window::TIME_WIDGET_WIDTH + fillet_extra);
-    let height = px(crate::ui::time_window::time_widget_height(false, 0));
-    let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.timewidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "time-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::RIGHT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "time-widget",
+            app_id: "com.timewidget",
+            content_width: crate::ui::time_window::TIME_WIDGET_WIDTH,
+            height: crate::ui::time_window::time_widget_height(false, 0),
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(
-                    bounds.right() - width - px(right_margin),
-                    bounds.top() + px(top_margin),
-                )
-            }
-            None => point(px(right_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 pub fn build_updates_window_options(
     cx: &App,
     item_count: usize,
     right_margin_override: Option<f32>,
-    flush_right: bool,
+    corners: PopupCorners,
 ) -> WindowOptions {
-    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::updates_window::UPDATES_WIDGET_WIDTH + fillet_extra);
-    let height = px(crate::ui::updates_window::updates_widget_height(item_count));
-    let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.updateswidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "updates-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::RIGHT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "updates-widget",
+            app_id: "com.updateswidget",
+            content_width: crate::ui::updates_window::UPDATES_WIDGET_WIDTH,
+            height: crate::ui::updates_window::updates_widget_height(item_count),
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(
-                    bounds.right() - width - px(right_margin),
-                    bounds.top() + px(top_margin),
-                )
-            }
-            None => point(px(right_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 pub fn build_power_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
-    flush_right: bool,
+    corners: PopupCorners,
+    has_kbd: bool,
 ) -> WindowOptions {
-    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::power_window::POWER_WIDGET_WIDTH + fillet_extra);
-    let has_kbd = crate::brightness::BrightnessService::get_kbd_brightness().is_ok();
-    let height = px(crate::ui::power_window::power_widget_height(has_kbd));
-    let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.powerwidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "power-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::RIGHT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "power-widget",
+            app_id: "com.powerwidget",
+            content_width: crate::ui::power_window::POWER_WIDGET_WIDTH,
+            height: crate::ui::power_window::power_widget_height(has_kbd),
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(
-                    bounds.right() - width - px(right_margin),
-                    bounds.top() + px(top_margin),
-                )
-            }
-            None => point(px(right_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 pub fn build_sound_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
-    flush_right: bool,
+    corners: PopupCorners,
     sink_count: usize,
     source_count: usize,
 ) -> WindowOptions {
-    let fillet_extra = if flush_right { 36.0 } else { 72.0 };
-    let width = px(crate::ui::sound_window::SOUND_WIDGET_WIDTH + fillet_extra);
-    let height = px(crate::ui::sound_window::sound_widget_height(
-        sink_count,
-        source_count,
-    ));
-    let window_size = Size { width, height };
-    let (top_margin, right_margin) = compute_margins(cx, right_margin_override);
-    let app_id = Some("com.soundwidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "sound-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::RIGHT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(right_margin), px(0.), px(0.))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "sound-widget",
+            app_id: "com.soundwidget",
+            content_width: crate::ui::sound_window::SOUND_WIDGET_WIDTH,
+            height: crate::ui::sound_window::sound_widget_height(sink_count, source_count),
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
             is_resizable: false,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(
-                    bounds.right() - width - px(right_margin),
-                    bounds.top() + px(top_margin),
-                )
-            }
-            None => point(px(right_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 pub fn wifi_widget_height(network_count: usize, max_height: f32) -> f32 {
@@ -840,71 +395,25 @@ pub fn build_wifi_window_options(
     config: &Config,
     cx: &App,
     left_margin: f32,
+    corners: PopupCorners,
     network_count: usize,
     content_width: f32,
 ) -> WindowOptions {
-    let width = px(content_width + 72.0);
-    let height = px(wifi_widget_height(
-        network_count,
-        config.window_height as f32,
-    ));
-    let window_size = Size { width, height };
-    let top_margin = 0.0;
-    let app_id = Some("com.wifiwidget".to_string());
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "wifi-widget".to_string(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::LEFT,
-                exclusive_zone: Some(px(0.)),
-                margin: Some((px(top_margin), px(0.), px(0.), px(left_margin))),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            focus: true,
-            show: true,
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "wifi-widget",
+            app_id: "com.wifiwidget",
+            content_width,
+            height: wifi_widget_height(network_count, config.window_height as f32),
+            corners,
+            horizontal: PopupHorizontal::Left {
+                margin: left_margin.max(0.0),
+            },
+            layer: Layer::Top,
             is_resizable: true,
-            is_movable: false,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    } else {
-        let display = cx
-            .primary_display()
-            .or_else(|| cx.displays().into_iter().next());
-        let origin = match display {
-            Some(display) => {
-                let bounds = display.visible_bounds();
-                point(bounds.left() + px(left_margin), bounds.top() + px(top_margin))
-            }
-            None => point(px(left_margin), px(top_margin)),
-        };
-
-        WindowOptions {
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: window_size,
-            })),
-            app_id,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            is_resizable: true,
-            inactive_frame_interval: None,
-            ..Default::default()
-        }
-    }
+        },
+    )
 }
 
 fn main() {
@@ -994,7 +503,8 @@ fn main() {
                     .await;
                 let handle = cx
                     .update(|cx| {
-                        let options = build_hardware_window_options(cx, Some(96.0), false);
+                        let options =
+                            build_hardware_window_options(cx, Some(96.0), PopupCorners::Both);
                         let stats = ui::hardware_window::HardwareSnapshot {
                             cpu_pct: 42,
                             mem_pct: 58,
@@ -1005,14 +515,17 @@ fn main() {
                         cx.open_window(options, move |window, cx| {
                             cx.new(move |cx| {
                                 ui::hardware_window::HardwareWidget::new(
-                                    window, cx, stats, history, false,
+                                    window,
+                                    cx,
+                                    stats,
+                                    history,
+                                    PopupCorners::Both,
                                 )
                             })
                         })
                     })
                     .await;
                 if let Ok(handle) = handle {
-                    // Wait for widget open animation to finish
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(500))
                         .await;
@@ -1056,7 +569,7 @@ fn main() {
                             &config_for_test,
                             cx,
                             Some(96.0),
-                            false,
+                            PopupCorners::Both,
                             3,
                             config_for_test.window_width as f32,
                         );
@@ -1070,7 +583,7 @@ fn main() {
                                     false,
                                     true,
                                     Vec::new(),
-                                    false,
+                                    PopupCorners::Both,
                                 )
                             })
                         })

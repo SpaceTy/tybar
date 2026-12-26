@@ -2,13 +2,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{
-    div, px, rgb, rgba, svg, AnimationExt, App, ClickEvent, Context, FontWeight, MouseButton,
-    MouseDownEvent, MouseUpEvent, Render, Subscription, Window,
-};
+use gpui::{div, px, rgb, rgba, svg, App, ClickEvent, Context, FontWeight, Render, Subscription, Window};
 
 use crate::ui::device_row::render_switch;
-use crate::ui::{close_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::popup::{
+    format_elapsed, header_icon_button, refresh_button, PopupCorners, PopupLifecycle,
+    ResizeAnimator,
+};
 use crate::wifi::{WifiNetwork, WifiService};
 
 pub const WIFI_PADDING: f32 = 8.0;
@@ -25,97 +25,11 @@ pub struct WifiWidget {
     refreshing: bool,
     refresh_gen: u64,
     last_updated: Instant,
-    resize_anim: Option<(f32, f32, f32, f32, Instant)>,
-    mouse_down: bool,
-    swipe_start: Option<(f32, Instant)>,
-    swipe_ignore: bool,
-    was_active: bool,
-    close_started: Option<Instant>,
+    last_elapsed_label: String,
+    cached_target_size: Option<(f32, f32)>,
+    resize_anim: ResizeAnimator,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
-}
-
-fn icon_button(
-    id: &'static str,
-    icon_path: &'static str,
-    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(28.))
-        .rounded_sm()
-        .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xffffff1a)))
-        .active(|style| style.opacity(0.7))
-        .on_click(listener)
-        .child(
-            svg()
-                .path(icon_path)
-                .size(px(16.))
-                .text_color(rgb(0xffffff)),
-        )
-}
-
-fn format_elapsed(since: Instant) -> String {
-    let secs = since.elapsed().as_secs();
-    if secs < 60 {
-        format!("{secs}")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{}h", secs / 3600)
-    }
-}
-
-fn refresh_button(
-    id: &'static str,
-    spinning: bool,
-    last_updated: Instant,
-    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let icon = svg()
-        .path("icons/refresh.svg")
-        .size(px(22.))
-        .text_color(rgb(0xffffff));
-
-    let icon_el: gpui::AnyElement = if spinning {
-        icon.with_animation(
-            (id, 1usize),
-            gpui::Animation::new(Duration::from_millis(1800)).repeat(),
-            |el, delta| el.with_transformation(gpui::Transformation::rotate(gpui::percentage(delta))),
-        )
-        .into_any_element()
-    } else {
-        icon.into_any_element()
-    };
-
-    div()
-        .id(id)
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(28.))
-        .rounded_sm()
-        .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xffffff1a)))
-        .active(|style| style.opacity(0.7))
-        .on_click(listener)
-        .child(icon_el)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xffffff))
-                .child(format_elapsed(last_updated)),
-        )
 }
 
 fn render_network_row(
@@ -184,6 +98,7 @@ impl WifiWidget {
         wifi_service: Arc<Mutex<WifiService>>,
         enabled: bool,
         networks: Vec<WifiNetwork>,
+        corners: PopupCorners,
     ) -> Self {
         let mut this = Self {
             wifi_service,
@@ -192,58 +107,17 @@ impl WifiWidget {
             refreshing: false,
             refresh_gen: 0,
             last_updated: Instant::now(),
-            resize_anim: None,
-            mouse_down: false,
-            swipe_start: None,
-            swipe_ignore: false,
-            was_active: window.is_window_active(),
-            close_started: None,
+            last_elapsed_label: "0".to_string(),
+            cached_target_size: None,
+            resize_anim: ResizeAnimator::default(),
+            popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-
-            if !this.was_active {
-                return;
-            }
-
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(should_stop) => should_stop,
-                        Err(_) => true,
-                    };
-
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         if this.enabled {
             cx.spawn(async move |this, cx| {
@@ -257,14 +131,22 @@ impl WifiWidget {
                 cx.background_executor()
                     .timer(Duration::from_secs(1))
                     .await;
-                if this
+                let keep_going = this
                     .update(cx, |this, cx| {
-                        if !this.refreshing {
-                            cx.notify();
+                        if this.popup.is_closing() {
+                            return false;
                         }
+                        if !this.refreshing {
+                            let label = format_elapsed(this.last_updated);
+                            if label != this.last_elapsed_label {
+                                this.last_elapsed_label = label;
+                                cx.notify();
+                            }
+                        }
+                        true
                     })
-                    .is_err()
-                {
+                    .unwrap_or(false);
+                if !keep_going {
                     break;
                 }
             }
@@ -275,21 +157,7 @@ impl WifiWidget {
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(WIDGET_CLOSE_DURATION)
-                .await;
-            let _ = this.update_in(cx, |_this, window, _cx| {
-                window.remove_window();
-            });
-        })
-        .detach();
+        self.popup.start_close(window, cx);
     }
 
     fn refresh_networks(&mut self, cx: &mut Context<Self>) {
@@ -321,9 +189,13 @@ impl WifiWidget {
                 if this.refresh_gen != gen {
                     return;
                 }
-                this.networks = networks;
+                if this.networks != networks {
+                    this.networks = networks;
+                    this.cached_target_size = None;
+                }
                 this.enabled = actual_enabled;
                 this.last_updated = Instant::now();
+                this.last_elapsed_label = "0".to_string();
                 this.refreshing = false;
                 cx.notify();
             });
@@ -337,7 +209,10 @@ impl WifiWidget {
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         self.refreshing = false;
         if !enabled {
-            self.networks.clear();
+            if !self.networks.is_empty() {
+                self.networks.clear();
+                self.cached_target_size = None;
+            }
         }
         cx.notify();
 
@@ -372,7 +247,10 @@ impl WifiWidget {
                             return true;
                         }
                         if !networks.is_empty() {
-                            this.networks = networks;
+                            if this.networks != networks {
+                                this.networks = networks;
+                                this.cached_target_size = None;
+                            }
                             cx.notify();
                             return true;
                         }
@@ -439,9 +317,10 @@ impl WifiWidget {
             .items_center()
             .h(px(WIFI_HEADER_ROW_HEIGHT))
             .gap(px(6.))
-            .child(icon_button(
+            .child(header_icon_button(
                 "wifi-settings-button",
                 "icons/settings.svg",
+                16.0,
                 |_: &ClickEvent, _window, _cx| {
                     let _ = std::process::Command::new("nm-connection-editor").spawn();
                 },
@@ -523,122 +402,46 @@ impl WifiWidget {
             .children(rows)
     }
 
-    fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
-
-        let Some((start_y, _started_at)) = self.swipe_start.take() else {
-            return;
-        };
-        let ignored = self.swipe_ignore;
-        self.swipe_ignore = false;
-
-        if ignored {
-            return;
-        }
-
-        if crate::ui::finish_swipe_close(start_y, y) {
-            self.start_close(window, cx);
-        } else {
-            cx.notify();
-        }
-    }
 }
 
 impl Render for WifiWidget {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.close_started.is_none() {
-            let target_w = crate::wifi_widget_width(&self.networks, window) + 72.0;
-            let target_h = crate::wifi_widget_height(self.networks.len(), 400.0);
-            let current = window.viewport_size();
-            let cur_w = f32::from(current.width);
-            let cur_h = f32::from(current.height);
-
-            let needs_new_anim = match self.resize_anim {
-                Some((_, _, to_w, to_h, _)) => {
-                    (to_w - target_w).abs() > 0.5 || (to_h - target_h).abs() > 0.5
-                }
-                None => (cur_w - target_w).abs() > 0.5 || (cur_h - target_h).abs() > 0.5,
-            };
-            if needs_new_anim {
-                self.resize_anim = Some((cur_w, cur_h, target_w, target_h, Instant::now()));
-            }
-
-            if let Some((from_w, from_h, to_w, to_h, started)) = self.resize_anim {
-                let raw_t = started.elapsed().as_secs_f32() / WIDGET_CLOSE_DURATION.as_secs_f32();
-                if raw_t >= 1.0 {
-                    window.resize(gpui::size(px(to_w), px(to_h)));
-                    self.resize_anim = None;
-                } else {
-                    let eased = close_ease(raw_t);
-                    let w = (from_w + (to_w - from_w) * eased).round();
-                    let h = (from_h + (to_h - from_h) * eased).round();
-                    window.resize(gpui::size(px(w), px(h)));
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await;
-                        let _ = this.update(cx, |_this, cx| cx.notify());
-                    })
-                    .detach();
-                }
-            }
+        if !self.popup.is_closing() {
+            let corners = self.popup.corners;
+            let (target_w, target_h) = *self.cached_target_size.get_or_insert_with(|| {
+                let w = crate::wifi_widget_width(&self.networks, window) + corners.extra_width();
+                let h = crate::wifi_widget_height(self.networks.len(), 400.0);
+                (w, h)
+            });
+            self.resize_anim.tick(target_w, target_h, window, cx);
         }
 
-        let body = div()
-            .id("wifi-root")
-            .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(px(WIFI_GAP))
-            .p(px(WIFI_PADDING))
-            .rounded_b(px(12.))
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
-            .text_sm()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.mouse_down = true;
-                    let y = event.position.y.as_f32();
-                    this.swipe_start = Some((y, Instant::now()));
-                    this.swipe_ignore = false;
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let Some((start_y, _)) = this.swipe_start else {
-                    return;
-                };
-                let y = event.position.y.as_f32();
-                let h = window.viewport_size().height.as_f32();
-                if crate::ui::update_swipe_close_drag(start_y, y, h) {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .child(self.render_header(cx))
-            .child(div().h(px(WIFI_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
-            .child(self.render_network_list(cx));
+        let body = PopupLifecycle::attach_swipe_handlers(
+            self.popup
+                .corners
+                .apply_bottom_rounding(
+                    div()
+                        .id("wifi-root")
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(WIFI_GAP))
+                        .p(px(WIFI_PADDING)),
+                )
+                .bg(rgba(0x000000ff))
+                .text_color(rgb(0xffffff))
+                .text_sm(),
+            cx,
+            |w| &mut w.popup,
+        )
+        .child(self.render_header(cx))
+        .child(div().h(px(WIFI_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
+        .child(self.render_network_list(cx));
 
-        wrap_widget_animation_with_corners(
+        self.popup.wrap_panel(
             "wifi-widget",
-            self.close_started.is_some(),
             window.viewport_size().height.as_f32(),
-            false,
             body,
         )
     }

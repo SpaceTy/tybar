@@ -2,7 +2,7 @@ use bluer::{Adapter, Address, Session};
 use tokio::runtime::Runtime;
 use anyhow::Result;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub address: Address,
     pub name: String,
@@ -12,17 +12,17 @@ pub struct BluetoothDevice {
 }
 
 impl BluetoothDevice {
-    pub fn get_icon_name(&self) -> String {
+    pub fn get_icon_name(&self) -> &'static str {
         match self.icon.as_str() {
-            "audio-card" | "audio-headset" => "audio-headphones".to_string(),
-            "input-keyboard" => "input-keyboard".to_string(),
-            "input-mouse" => "input-mouse".to_string(),
-            "input-tablet" => "input-tablet".to_string(),
-            "phone" => "phone".to_string(),
-            "computer" => "computer".to_string(),
-            "camera-photo" => "camera-photo".to_string(),
-            "camera-video" => "camera-video".to_string(),
-            _ => "bluetooth".to_string(),
+            "audio-card" | "audio-headset" => "audio-headphones",
+            "input-keyboard" => "input-keyboard",
+            "input-mouse" => "input-mouse",
+            "input-tablet" => "input-tablet",
+            "phone" => "phone",
+            "computer" => "computer",
+            "camera-photo" => "camera-photo",
+            "camera-video" => "camera-video",
+            _ => "bluetooth",
         }
     }
 }
@@ -36,7 +36,9 @@ pub struct BluetoothService {
 
 impl BluetoothService {
     pub fn new() -> Result<Self> {
-        let rt = Runtime::new()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let (session, adapter) = rt.block_on(async {
             let session = Session::new().await?;
             let adapter = session.default_adapter().await?;
@@ -49,6 +51,10 @@ impl BluetoothService {
             session,
             adapter,
         })
+    }
+
+    pub fn adapter_object_path(&self) -> String {
+        format!("/org/bluez/{}", self.adapter.name())
     }
 
     pub fn is_powered(&self) -> bool {
@@ -73,43 +79,54 @@ impl BluetoothService {
 
     pub fn get_devices(&self) -> Vec<BluetoothDevice> {
         self.rt.block_on(async {
-            let mut devices = Vec::new();
-            if let Ok(device_addresses) = self.adapter.device_addresses().await {
-                for addr in device_addresses {
-                    if let Ok(device) = self.adapter.device(addr) {
-                        let name = device.name().await.unwrap_or(None).unwrap_or_else(|| "Unknown Device".to_string());
-                        let icon = device.icon().await.unwrap_or(None).unwrap_or_else(|| "bluetooth".to_string());
-                        let connected = device.is_connected().await.unwrap_or(false);
-                        let paired = device.is_paired().await.unwrap_or(false);
+            let Ok(device_addresses) = self.adapter.device_addresses().await else {
+                return Vec::new();
+            };
 
-                        devices.push(BluetoothDevice {
-                            address: addr,
-                            name,
-                            icon,
-                            connected,
-                            paired,
-                        });
+            let futs = device_addresses.into_iter().filter_map(|addr| {
+                let device = self.adapter.device(addr).ok()?;
+                Some(async move {
+                    let (name, icon, connected, paired) = futures::join!(
+                        device.name(),
+                        device.icon(),
+                        device.is_connected(),
+                        device.is_paired(),
+                    );
+                    BluetoothDevice {
+                        address: addr,
+                        name: name
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "Unknown Device".to_string()),
+                        icon: icon
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "bluetooth".to_string()),
+                        connected: connected.unwrap_or(false),
+                        paired: paired.unwrap_or(false),
                     }
-                }
-            }
-            
+                })
+            });
+
+            let mut devices: Vec<BluetoothDevice> = futures::future::join_all(futs).await;
+
             // Sort devices: specific device first, then connected, then paired, then name
             devices.sort_by(|a, b| {
                 let a_special = a.name == "WF-C700";
                 let b_special = b.name == "WF-C700";
-                
+
                 if a_special != b_special {
                     return b_special.cmp(&a_special);
                 }
-                
+
                 if a.connected != b.connected {
                     return b.connected.cmp(&a.connected);
                 }
-                
+
                 if a.paired != b.paired {
                     return b.paired.cmp(&a.paired);
                 }
-                
+
                 a.name.cmp(&b.name)
             });
 

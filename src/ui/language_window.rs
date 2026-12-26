@@ -1,20 +1,13 @@
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{
-    div, px, rgb, rgba, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Render, Subscription, Window,
-};
+use gpui::{div, px, rgb, rgba, Context, MouseButton, Render, Subscription, Window};
 
 use crate::language::{
     find_next_unblocked, layout_name_to_flag, save_blocked_languages, switch_to_layout_index,
     KeyboardLayoutState,
 };
-use crate::ui::{
-    finish_swipe_close, update_swipe_close_drag, wrap_widget_animation_with_corners,
-    WIDGET_CLOSE_DURATION,
-};
+use crate::ui::popup::{PopupCorners, PopupLifecycle};
 
 pub const LANGUAGE_PADDING: f32 = 12.0;
 pub const LANGUAGE_CIRCLE_SIZE: f32 = 42.0;
@@ -42,11 +35,7 @@ pub struct LanguageWidget {
     current_idx: usize,
     blocked: HashSet<String>,
     widget_height: f32,
-    mouse_down: bool,
-    swipe_start_y: Option<f32>,
-    was_active: bool,
-    close_started: Option<Instant>,
-    flush_left: bool,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,91 +47,27 @@ impl LanguageWidget {
         current_idx: usize,
         blocked: HashSet<String>,
         widget_height: f32,
-        flush_left: bool,
+        corners: PopupCorners,
     ) -> Self {
         let mut this = Self {
             layouts,
             current_idx,
             blocked,
             widget_height,
-            mouse_down: false,
-            swipe_start_y: None,
-            was_active: window.is_window_active(),
-            close_started: None,
-            flush_left,
+            popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-            if !this.was_active {
-                return;
-            }
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(stop) => stop,
-                        Err(_) => true,
-                    };
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         this
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        let close_duration = WIDGET_CLOSE_DURATION;
-        cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(close_duration).await;
-            let _ = cx.update(|window, _| {
-                window.remove_window();
-            });
-        })
-        .detach();
-    }
-
-    fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(start_y) = self.swipe_start_y.take() {
-            if finish_swipe_close(start_y, y) {
-                self.mouse_down = false;
-                self.start_close(window, cx);
-                return;
-            }
-            cx.notify();
-        }
-        self.mouse_down = false;
+        self.popup.start_close(window, cx);
     }
 
     fn unblocked_count(&self) -> usize {
@@ -266,54 +191,28 @@ impl Render for LanguageWidget {
             }
         }
 
-        let body = div()
-            .id("language-widget-root")
-            .w_full()
-            .h_full()
-            .overflow_hidden()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .p(px(LANGUAGE_PADDING))
-            .when(self.flush_left, |el| el.rounded_br(px(12.)))
-            .when(!self.flush_left, |el| el.rounded_b(px(12.)))
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.mouse_down = true;
-                    this.swipe_start_y = Some(event.position.y.as_f32());
-                }),
-            )
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
-                if let Some(start_y) = this.swipe_start_y {
-                    if update_swipe_close_drag(start_y, event.position.y.as_f32(), widget_height) {
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .child(row);
-
-        wrap_widget_animation_with_corners(
-            "language-widget",
-            self.close_started.is_some(),
-            widget_height,
-            self.flush_left,
-            body,
+        let body = PopupLifecycle::attach_swipe_handlers(
+            self.popup
+                .corners
+                .apply_bottom_rounding(
+                    div()
+                        .id("language-widget-root")
+                        .w_full()
+                        .h_full()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .p(px(LANGUAGE_PADDING)),
+                )
+                .bg(rgba(0x000000ff))
+                .text_color(rgb(0xffffff)),
+            cx,
+            |w| &mut w.popup,
         )
+        .child(row);
+
+        self.popup.wrap_panel("language-widget", widget_height, body)
     }
 }

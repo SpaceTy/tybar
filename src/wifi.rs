@@ -3,7 +3,7 @@ use std::process::Command;
 
 use anyhow::{bail, Result};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WifiNetwork {
     pub ssid: String,
     pub signal: u8,

@@ -1,5 +1,4 @@
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -8,7 +7,7 @@ use gpui::{
 };
 
 use crate::brightness::BrightnessService;
-use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::popup::{PopupCorners, PopupLifecycle, SliderCoalescer};
 
 pub const POWER_WIDGET_WIDTH: f32 = 350.0;
 const POWER_PADDING: f32 = 8.0;
@@ -82,119 +81,47 @@ pub struct PowerWidget {
     screen_brightness: f64,
     kbd_brightness: f64,
     has_kbd_brightness: bool,
+    screen_slider: SliderCoalescer,
+    kbd_slider: SliderCoalescer,
     dragging_slider: Option<SliderKind>,
-    mouse_down: bool,
-    swipe_start: Option<(f32, Instant)>,
-    swipe_ignore: bool,
-    was_active: bool,
-    close_started: Option<Instant>,
-    flush_right: bool,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl PowerWidget {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, flush_right: bool) -> Self {
-        let has_kbd_brightness = BrightnessService::get_kbd_brightness().is_ok();
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        corners: PopupCorners,
+        has_kbd_brightness: bool,
+    ) -> Self {
+        let initial_screen = BrightnessService::get_screen_brightness().unwrap_or(0.0);
+        let initial_kbd = if has_kbd_brightness {
+            BrightnessService::get_kbd_brightness().unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let mut this = Self {
-            screen_brightness: 0.0,
-            kbd_brightness: 0.0,
+            screen_brightness: initial_screen,
+            kbd_brightness: initial_kbd,
             has_kbd_brightness,
+            screen_slider: SliderCoalescer::new(),
+            kbd_slider: SliderCoalescer::new(),
             dragging_slider: None,
-            mouse_down: false,
-            swipe_start: None,
-            swipe_ignore: false,
-            was_active: window.is_window_active(),
-            close_started: None,
-            flush_right,
+            popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-
-            if !this.was_active {
-                return;
-            }
-
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(should_stop) => should_stop,
-                        Err(_) => true,
-                    };
-
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
-
-        // Defer reading values until after the first frame is presented.
-        cx.spawn(async move |this, cx| {
-            let (screen, kbd) = cx
-                .background_executor()
-                .spawn(async move {
-                    let screen = BrightnessService::get_screen_brightness().ok();
-                    let kbd = BrightnessService::get_kbd_brightness().ok();
-                    (screen, kbd)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if let Some(v) = screen {
-                    this.screen_brightness = v;
-                }
-                if let Some(v) = kbd {
-                    this.kbd_brightness = v;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         this
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(WIDGET_CLOSE_DURATION)
-                .await;
-            let _ = this.update_in(cx, |_this, window, _cx| {
-                window.remove_window();
-            });
-        })
-        .detach();
+        self.popup.start_close(window, cx);
     }
 
     fn slider_x_bounds() -> (f32, f32) {
@@ -212,23 +139,40 @@ impl PowerWidget {
 
     fn set_slider_value(&mut self, kind: SliderKind, value: f64, cx: &mut Context<Self>) {
         let clamped = value.clamp(0.0, 100.0);
-        match kind {
-            SliderKind::ScreenBrightness => self.screen_brightness = clamped,
-            SliderKind::KbdBrightness => self.kbd_brightness = clamped,
-        }
+        let pct_int = clamped.round() as i32;
+        let prev_int = match kind {
+            SliderKind::ScreenBrightness => {
+                let prev = self.screen_brightness.round() as i32;
+                self.screen_brightness = clamped;
+                prev
+            }
+            SliderKind::KbdBrightness => {
+                let prev = self.kbd_brightness.round() as i32;
+                self.kbd_brightness = clamped;
+                prev
+            }
+        };
         cx.notify();
 
-        cx.background_executor()
-            .spawn(async move {
-                let res = match kind {
-                    SliderKind::ScreenBrightness => BrightnessService::set_screen_brightness(clamped),
-                    SliderKind::KbdBrightness => BrightnessService::set_kbd_brightness(clamped),
-                };
-                if let Err(err) = res {
-                    eprintln!("Failed to set {kind:?}: {err:#}");
+        if pct_int == prev_int {
+            return;
+        }
+
+        let slider = match kind {
+            SliderKind::ScreenBrightness => &self.screen_slider,
+            SliderKind::KbdBrightness => &self.kbd_slider,
+        };
+        slider.schedule(pct_int, cx, move |target| {
+            let res = match kind {
+                SliderKind::ScreenBrightness => {
+                    BrightnessService::set_screen_brightness(target as f64)
                 }
-            })
-            .detach();
+                SliderKind::KbdBrightness => BrightnessService::set_kbd_brightness(target as f64),
+            };
+            if let Err(err) = res {
+                eprintln!("Failed to set {kind:?}: {err:#}");
+            }
+        });
     }
 
     fn render_slider_row(
@@ -292,7 +236,7 @@ impl PowerWidget {
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                     this.dragging_slider = Some(kind);
-                                    this.swipe_ignore = true;
+                                    this.popup.ignore_swipe();
                                     let val = Self::value_from_x(event.position.x.as_f32());
                                     this.set_slider_value(kind, val, cx);
                                 }),
@@ -352,7 +296,7 @@ impl PowerWidget {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseDownEvent, _window, _cx| {
-                    this.swipe_ignore = true;
+                    this.popup.ignore_swipe();
                 }),
             )
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
@@ -413,50 +357,34 @@ impl PowerWidget {
     }
 
     fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
         self.dragging_slider = None;
-
-        let Some((start_y, _started_at)) = self.swipe_start.take() else {
-            return;
-        };
-        let ignored = self.swipe_ignore;
-        self.swipe_ignore = false;
-
-        if ignored {
-            return;
-        }
-
-        if crate::ui::finish_swipe_close(start_y, y) {
-            self.start_close(window, cx);
-        } else {
-            cx.notify();
-        }
+        self.popup.on_pointer_up(y, window, cx);
     }
 }
 
 impl Render for PowerWidget {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = div()
-            .id("power-root")
-            .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(POWER_GAP))
-            .p(px(POWER_PADDING))
-            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
-            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
+        let body = self
+            .popup
+            .corners
+            .apply_bottom_rounding(
+                div()
+                    .id("power-root")
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(POWER_GAP))
+                    .p(px(POWER_PADDING)),
+            )
             .bg(rgba(0x000000ff))
             .text_color(rgb(0xffffff))
             .text_sm()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.mouse_down = true;
-                    let y = event.position.y.as_f32();
-                    this.swipe_start = Some((y, Instant::now()));
-                    this.swipe_ignore = false;
+                    this.popup.on_pointer_down(event.position.y.as_f32());
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
@@ -465,18 +393,8 @@ impl Render for PowerWidget {
                     this.set_slider_value(kind, val, cx);
                     return;
                 }
-                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let Some((start_y, _)) = this.swipe_start else {
-                    return;
-                };
-                if !this.swipe_ignore {
-                    let h = window.viewport_size().height.as_f32();
-                    if crate::ui::update_swipe_close_drag(start_y, event.position.y.as_f32(), h) {
-                        cx.notify();
-                    }
-                }
+                let h = window.viewport_size().height.as_f32();
+                this.popup.on_pointer_move(event, h, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -511,11 +429,9 @@ impl Render for PowerWidget {
             .child(div().w_full().h(px(DIVIDER_HEIGHT)).bg(rgba(0xffffff22)))
             .child(self.render_power_actions(cx));
 
-        wrap_widget_animation_with_corners(
+        self.popup.wrap_panel(
             "power-widget",
-            self.close_started.is_some(),
             power_widget_height(self.has_kbd_brightness),
-            self.flush_right,
             body,
         )
     }

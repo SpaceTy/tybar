@@ -1,18 +1,14 @@
 use std::f32::consts::PI;
 use std::fs;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::io::{BufRead, BufReader};
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{
-    canvas, div, point, px, rgb, rgba, Context, FontWeight, MouseButton, MouseDownEvent,
-    MouseUpEvent, PathBuilder, Render, Subscription, Window,
-};
+use gpui::{canvas, div, point, px, rgb, rgba, Context, FontWeight, PathBuilder, Render, Subscription, Window};
 
-use crate::ui::{
-    anim_debug_enabled, close_ease, macos_swipe_ease, wrap_widget_animation_with_corners,
-    WIDGET_CLOSE_DURATION,
-};
+use crate::ui::anim_debug_enabled;
+use crate::ui::popup::{PopupCorners, PopupLifecycle, ProgressAnimator};
 
 pub const HARDWARE_WIDGET_WIDTH: f32 = 166.0;
 pub const HARDWARE_WIDGET_HEIGHT: f32 = 168.0;
@@ -30,9 +26,9 @@ pub struct HardwareSnapshot {
 
 #[derive(Debug, Clone, Default)]
 pub struct HardwareHistory {
-    pub cpu: Vec<f32>,
-    pub mem: Vec<f32>,
-    pub power: Vec<f32>,
+    pub cpu: Arc<Vec<f32>>,
+    pub mem: Arc<Vec<f32>>,
+    pub power: Arc<Vec<f32>>,
 }
 
 impl HardwareHistory {
@@ -40,9 +36,9 @@ impl HardwareHistory {
         let cpu = (cpu_pct.min(100) as f32) / 100.0;
         let mem = (mem_pct.min(100) as f32) / 100.0;
         let power = parse_power_ratio(power_watts);
-        push_capped(&mut self.cpu, cpu, HISTORY_LEN);
-        push_capped(&mut self.mem, mem, HISTORY_LEN);
-        push_capped(&mut self.power, power, HISTORY_LEN);
+        push_capped(Arc::make_mut(&mut self.cpu), cpu, HISTORY_LEN);
+        push_capped(Arc::make_mut(&mut self.mem), mem, HISTORY_LEN);
+        push_capped(Arc::make_mut(&mut self.power), power, HISTORY_LEN);
     }
 }
 
@@ -82,52 +78,74 @@ pub struct HardwareWidget {
     stats: HardwareSnapshot,
     history: HardwareHistory,
     extra: ExtraHardwareInfo,
-    core_history: Vec<Vec<f32>>,
+    core_history: Arc<Vec<Vec<f32>>>,
     prev_cores: Vec<(u64, u64)>,
     hovered_metric: Option<MetricKind>,
     cpu_expanded: bool,
-    cpu_expand_progress: f32,
-    cpu_anim_gen: u64,
-    mouse_down: bool,
-    swipe_start: Option<(f32, Instant)>,
-    was_active: bool,
-    close_started: Option<Instant>,
-    flush_right: bool,
+    cpu_anim: ProgressAnimator,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
 
 fn read_core_times() -> Vec<(u64, u64)> {
-    let Ok(content) = fs::read_to_string("/proc/stat") else {
+    let Ok(file) = fs::File::open("/proc/stat") else {
         return Vec::new();
     };
-    content
-        .lines()
-        .filter(|line| {
-            let mut parts = line.split_whitespace();
-            matches!(parts.next(), Some(name) if name.starts_with("cpu") && name.len() > 3)
-        })
-        .filter_map(|line| {
-            let nums: Vec<u64> = line
-                .split_whitespace()
-                .skip(1)
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            if nums.len() < 4 {
-                return None;
+    let mut reader = BufReader::new(file);
+    let mut line = String::with_capacity(128);
+    let mut cores = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if name == "cpu" {
+            continue;
+        }
+        if !name.starts_with("cpu") {
+            // Per-core cpuN lines are contiguous at the top of /proc/stat.
+            break;
+        }
+        let mut total = 0u64;
+        let mut idle = 0u64;
+        let mut count = 0usize;
+        for tok in parts {
+            if let Ok(n) = tok.parse::<u64>() {
+                if count == 3 || count == 4 {
+                    idle = idle.saturating_add(n);
+                }
+                total = total.saturating_add(n);
+                count += 1;
             }
-            let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-            let total: u64 = nums.iter().sum();
-            Some((total, idle))
-        })
-        .collect()
+        }
+        if count >= 4 {
+            cores.push((total, idle));
+        }
+    }
+    cores
 }
 
-fn read_extra_info() -> ExtraHardwareInfo {
-    let mut info = ExtraHardwareInfo::default();
-    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+fn read_extra_info(core_count: usize) -> ExtraHardwareInfo {
+    let mut info = ExtraHardwareInfo {
+        core_count,
+        ..Default::default()
+    };
+    if let Ok(file) = fs::File::open("/proc/meminfo") {
+        let mut reader = BufReader::new(file);
+        let mut line = String::with_capacity(64);
         let mut total_kb = 0.0_f32;
         let mut avail_kb = 0.0_f32;
-        for line in meminfo.lines() {
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 total_kb = rest
                     .split_whitespace()
@@ -141,23 +159,16 @@ fn read_extra_info() -> ExtraHardwareInfo {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0.0);
             }
+            if total_kb > 0.0 && avail_kb > 0.0 {
+                break;
+            }
         }
         info.mem_total_gb = total_kb / (1024.0 * 1024.0);
         info.mem_used_gb = (total_kb - avail_kb).max(0.0) / (1024.0 * 1024.0);
     }
-    if let Ok(out) = Command::new("df").args(["-B1", "/"]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(line) = text.lines().nth(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 3 {
-                let total_b = cols[1].parse::<f64>().unwrap_or(0.0);
-                let used_b = cols[2].parse::<f64>().unwrap_or(0.0);
-                info.disk_total_gb = (total_b / 1_073_741_824.0) as f32;
-                info.disk_used_gb = (used_b / 1_073_741_824.0) as f32;
-            }
-        }
-    }
-    info.core_count = read_core_times().len();
+    let (used_b, total_b, _) = crate::sysmon::read_root_disk_stats();
+    info.disk_total_gb = (total_b as f64 / 1_073_741_824.0) as f32;
+    info.disk_used_gb = (used_b as f64 / 1_073_741_824.0) as f32;
     info
 }
 
@@ -217,7 +228,9 @@ fn draw_radial_history(
     let inner_r = outer_radius - 3.5;
     let denom = (len - 1).max(1) as f32;
 
-    // Draw segment-by-segment so alpha fades gently toward the center.
+    // Batch into 4 alpha buckets instead of 29 individual GPU path tessellations.
+    const BUCKETS: usize = 4;
+    let mut builders: [Option<PathBuilder>; BUCKETS] = [None, None, None, None];
     for i in 1..len {
         let age_prev = (len - 1 - (i - 1)) as f32 / denom;
         let age_curr = (len - 1 - i) as f32 / denom;
@@ -235,13 +248,20 @@ fn draw_radial_history(
             center.y + px(r_curr * a_curr.sin()),
         );
 
-        let mut builder = PathBuilder::stroke(px(1.25));
+        let bucket = ((age_curr * BUCKETS as f32) as usize).min(BUCKETS - 1);
+        let builder = builders[bucket].get_or_insert_with(|| PathBuilder::stroke(px(1.25)));
         builder.move_to(p0);
         builder.line_to(p1);
-        if let Ok(path) = builder.build() {
-            let mut seg_color = accent;
-            seg_color.a = (1.0 - age_curr * 0.72).clamp(0.18, 0.9);
-            window.paint_path(path, seg_color);
+    }
+
+    for (bucket, maybe_builder) in builders.into_iter().enumerate() {
+        if let Some(builder) = maybe_builder {
+            if let Ok(path) = builder.build() {
+                let mid_age = (bucket as f32 + 0.5) / BUCKETS as f32;
+                let mut seg_color = accent;
+                seg_color.a = (1.0 - mid_age * 0.72).clamp(0.18, 0.9);
+                window.paint_path(path, seg_color);
+            }
         }
     }
 }
@@ -252,11 +272,11 @@ impl HardwareWidget {
         cx: &mut Context<Self>,
         stats: HardwareSnapshot,
         history: HardwareHistory,
-        flush_right: bool,
+        corners: PopupCorners,
     ) -> Self {
         let prev_cores = read_core_times();
-        let extra = read_extra_info();
-        let core_history = vec![Vec::new(); prev_cores.len()];
+        let extra = read_extra_info(prev_cores.len());
+        let core_history = Arc::new(vec![Vec::new(); prev_cores.len()]);
 
         let mut this = Self {
             stats,
@@ -266,94 +286,15 @@ impl HardwareWidget {
             prev_cores,
             hovered_metric: None,
             cpu_expanded: false,
-            cpu_expand_progress: 0.0,
-            cpu_anim_gen: 0,
-            mouse_down: false,
-            swipe_start: None,
-            was_active: window.is_window_active(),
-            close_started: None,
-            flush_right,
+            cpu_anim: ProgressAnimator::new(0.0),
+            popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-            if !this.was_active {
-                return;
-            }
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(stop) => stop,
-                        Err(_) => true,
-                    };
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
-
-        // Live 1s poll for per-core CPU history and memory/disk details
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(1))
-                .await;
-            let (curr_cores, extra) = cx
-                .background_executor()
-                .spawn(async move { (read_core_times(), read_extra_info()) })
-                .await;
-            let ok = this
-                .update(cx, |this, cx| {
-                    if this.core_history.len() != curr_cores.len() {
-                        this.core_history = vec![Vec::new(); curr_cores.len()];
-                    }
-                    for (i, &(total, idle)) in curr_cores.iter().enumerate() {
-                        let usage = if let Some(&(pt, pi)) = this.prev_cores.get(i) {
-                            let dt = total.saturating_sub(pt);
-                            let di = idle.saturating_sub(pi);
-                            if dt > 0 {
-                                ((dt.saturating_sub(di)) as f32 / dt as f32).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            }
-                        } else {
-                            0.0
-                        };
-                        push_capped(&mut this.core_history[i], usage, HISTORY_LEN);
-                    }
-                    this.prev_cores = curr_cores;
-                    this.extra = extra;
-                    cx.notify();
-                })
-                .is_ok();
-            if !ok {
-                break;
-            }
-        })
-        .detach();
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         this
     }
@@ -366,81 +307,59 @@ impl HardwareWidget {
     ) {
         self.stats = stats;
         self.history = history;
-        cx.notify();
-    }
 
-    pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(WIDGET_CLOSE_DURATION)
+        // Sample per-core CPU & extra info in lockstep with TopBar's 1s tick
+        // so HardwareWidget redraws ONCE per second instead of twice out of phase.
+        cx.spawn(async move |this, cx| {
+            let (curr_cores, extra) = cx
+                .background_executor()
+                .spawn(async move {
+                    let cores = read_core_times();
+                    let extra = read_extra_info(cores.len());
+                    (cores, extra)
+                })
                 .await;
-            let _ = this.update_in(cx, |_this, window, _cx| {
-                window.remove_window();
+            let _ = this.update(cx, |this, cx| {
+                let core_hist = Arc::make_mut(&mut this.core_history);
+                if core_hist.len() != curr_cores.len() {
+                    *core_hist = vec![Vec::new(); curr_cores.len()];
+                }
+                for (i, &(total, idle)) in curr_cores.iter().enumerate() {
+                    let usage = if let Some(&(pt, pi)) = this.prev_cores.get(i) {
+                        let dt = total.saturating_sub(pt);
+                        let di = idle.saturating_sub(pi);
+                        if dt > 0 {
+                            ((dt.saturating_sub(di)) as f32 / dt as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    push_capped(&mut core_hist[i], usage, HISTORY_LEN);
+                }
+                this.prev_cores = curr_cores;
+                this.extra = extra;
+                cx.notify();
             });
         })
         .detach();
     }
 
+    pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup.start_close(window, cx);
+    }
+
     fn current_width(&self) -> f32 {
-        (HARDWARE_WIDGET_WIDTH + CPU_GRAPH_EXTRA_WIDTH * self.cpu_expand_progress).round()
+        (HARDWARE_WIDGET_WIDTH + CPU_GRAPH_EXTRA_WIDTH * self.cpu_anim.value()).round()
     }
 
     pub fn toggle_cpu_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cpu_expanded = !self.cpu_expanded;
-        self.cpu_anim_gen = self.cpu_anim_gen.wrapping_add(1);
-        let gen = self.cpu_anim_gen;
         let expanding = self.cpu_expanded;
-        let start = self.cpu_expand_progress;
         let target = if expanding { 1.0 } else { 0.0 };
-        let start_time = Instant::now();
-
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(8))
-                .await;
-            let raw_t = (start_time.elapsed().as_secs_f32()
-                / CPU_GRAPH_ANIM_DURATION.as_secs_f32())
-            .clamp(0.0, 1.0);
-            let eased = if expanding {
-                macos_swipe_ease(raw_t)
-            } else {
-                close_ease(raw_t)
-            };
-            let progress = start + (target - start) * eased;
-            let done = raw_t >= 1.0;
-
-            let keep_going = match this.update_in(cx, |this, _window, cx| {
-                if this.cpu_anim_gen != gen {
-                    return false;
-                }
-                this.cpu_expand_progress = if done { target } else { progress };
-                if anim_debug_enabled() {
-                    println!(
-                        "[HW-ANIM] expanding={} raw_t={:.3} progress={:.3} width={:.1} done={}",
-                        expanding,
-                        raw_t,
-                        this.cpu_expand_progress,
-                        this.current_width(),
-                        done
-                    );
-                }
-                cx.notify();
-                !done
-            }) {
-                Ok(cont) => cont,
-                Err(_) => false,
-            };
-            if !keep_going {
-                break;
-            }
-        })
-        .detach();
+        self.cpu_anim
+            .animate_to(target, CPU_GRAPH_ANIM_DURATION, expanding, window, cx);
     }
 
     fn render_ring_card(
@@ -451,7 +370,7 @@ impl HardwareWidget {
         value_text: String,
         pct: u32,
         accent: gpui::Rgba,
-        radial_history: Vec<f32>,
+        radial_history: Arc<Vec<f32>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_hovered =
@@ -635,21 +554,23 @@ impl HardwareWidget {
             )
     }
 
-    fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
-        let Some((start_y, _started_at)) = self.swipe_start.take() else {
-            return;
-        };
-        if crate::ui::finish_swipe_close(start_y, y) {
-            self.start_close(window, cx);
-        } else {
-            cx.notify();
-        }
-    }
 }
 
 impl Render for HardwareWidget {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((raw_t, expanding, done)) = self.cpu_anim.tick(window, cx) {
+            if anim_debug_enabled() {
+                println!(
+                    "[HW-ANIM] expanding={} raw_t={:.3} progress={:.3} width={:.1} done={}",
+                    expanding,
+                    raw_t,
+                    self.cpu_anim.value(),
+                    self.current_width(),
+                    done
+                );
+            }
+        }
+
         let power_text = if self.stats.power_watts.is_empty() {
             "—".to_string()
         } else {
@@ -713,7 +634,7 @@ impl Render for HardwareWidget {
                         format!("{}%", self.stats.disk_pct),
                         self.stats.disk_pct,
                         rgb(0x94e2d5),
-                        Vec::new(),
+                        Arc::new(Vec::new()),
                         cx,
                     ))
                     .child(self.render_ring_card(
@@ -728,73 +649,44 @@ impl Render for HardwareWidget {
                     )),
             );
 
-        let body = div()
-            .id("hardware-widget-root")
-            .w_full()
-            .h(px(HARDWARE_WIDGET_HEIGHT))
-            .overflow_hidden()
-            .flex()
-            .flex_row()
-            .justify_end()
-            .items_stretch()
-            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
-            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.mouse_down = true;
-                    this.swipe_start = Some((event.position.y.as_f32(), Instant::now()));
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let Some((start_y, _)) = this.swipe_start else {
-                    return;
-                };
-                let y = event.position.y.as_f32();
-                let h = window.viewport_size().height.as_f32();
-                if crate::ui::update_swipe_close_drag(start_y, y, h) {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .when(self.cpu_expand_progress > 0.001, |el| {
-                el.child(
+        let cpu_progress = self.cpu_anim.value();
+        let body = PopupLifecycle::attach_swipe_handlers(
+            self.popup
+                .corners
+                .apply_bottom_rounding(
                     div()
-                        .w(px((CPU_GRAPH_EXTRA_WIDTH * self.cpu_expand_progress).round()))
-                        .h_full()
+                        .id("hardware-widget-root")
+                        .w_full()
+                        .h(px(HARDWARE_WIDGET_HEIGHT))
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .justify_end()
-                        .overflow_hidden()
-                        .child(self.render_cpu_graph()),
+                        .items_stretch(),
                 )
-            })
-            .child(gauges);
+                .bg(rgba(0x000000ff))
+                .text_color(rgb(0xffffff)),
+            cx,
+            |w| &mut w.popup,
+        )
+        .when(cpu_progress > 0.001, |el| {
+            el.child(
+                div()
+                    .w(px((CPU_GRAPH_EXTRA_WIDTH * cpu_progress).round()))
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .overflow_hidden()
+                    .child(self.render_cpu_graph()),
+            )
+        })
+        .child(gauges);
 
-        let fillet_extra = if self.flush_right { 36.0 } else { 72.0 };
-        let inner = wrap_widget_animation_with_corners(
-            "hardware-widget",
-            self.close_started.is_some(),
-            HARDWARE_WIDGET_HEIGHT,
-            self.flush_right,
-            body,
-        );
+        let fillet_extra = self.popup.corners.extra_width();
+        let inner = self
+            .popup
+            .wrap_panel("hardware-widget", HARDWARE_WIDGET_HEIGHT, body);
 
         div()
             .size_full()

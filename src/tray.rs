@@ -47,28 +47,46 @@ pub struct TrayItem {
     pub status: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum TrayAction {
-    Activate { key: String, x: i32, y: i32 },
-    SecondaryActivate { key: String, x: i32, y: i32 },
-    ContextMenu { key: String, x: i32, y: i32 },
-    MenuEvent { key: String, id: i32 },
+    Activate {
+        key: String,
+        x: i32,
+        y: i32,
+    },
+    SecondaryActivate {
+        key: String,
+        x: i32,
+        y: i32,
+    },
+    ContextMenu {
+        key: String,
+        x: i32,
+        y: i32,
+        reply: futures::channel::oneshot::Sender<TrayMenu>,
+    },
+    MenuEvent {
+        key: String,
+        id: i32,
+    },
 }
 
 pub struct TrayService {
     items: Arc<Mutex<Vec<TrayItem>>>,
-    pending_menu: Arc<Mutex<Option<TrayMenu>>>,
+    item_subscribers: Arc<Mutex<Vec<futures::channel::mpsc::UnboundedSender<Vec<TrayItem>>>>>,
     action_tx: mpsc::UnboundedSender<TrayAction>,
 }
 
 impl TrayService {
     pub fn new() -> Result<Self> {
         let items: Arc<Mutex<Vec<TrayItem>>> = Arc::new(Mutex::new(Vec::new()));
-        let pending_menu: Arc<Mutex<Option<TrayMenu>>> = Arc::new(Mutex::new(None));
+        let item_subscribers: Arc<
+            Mutex<Vec<futures::channel::mpsc::UnboundedSender<Vec<TrayItem>>>>,
+        > = Arc::new(Mutex::new(Vec::new()));
         let (action_tx, action_rx) = mpsc::unbounded_channel();
 
         let items_clone = items.clone();
-        let pending_menu_clone = pending_menu.clone();
+        let subs_clone = item_subscribers.clone();
         thread::Builder::new()
             .name("tybar-tray".to_string())
             .spawn(move || {
@@ -82,16 +100,14 @@ impl TrayService {
                         return;
                     }
                 };
-                if let Err(err) =
-                    rt.block_on(run_tray_loop(items_clone, pending_menu_clone, action_rx))
-                {
+                if let Err(err) = rt.block_on(run_tray_loop(items_clone, subs_clone, action_rx)) {
                     eprintln!("Tray service stopped: {err:#}");
                 }
             })?;
 
         Ok(Self {
             items,
-            pending_menu,
+            item_subscribers,
             action_tx,
         })
     }
@@ -100,8 +116,12 @@ impl TrayService {
         self.items.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn take_pending_menu(&self) -> Option<TrayMenu> {
-        self.pending_menu.lock().ok().and_then(|mut g| g.take())
+    pub fn subscribe_items(&self) -> futures::channel::mpsc::UnboundedReceiver<Vec<TrayItem>> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        if let Ok(mut subs) = self.item_subscribers.lock() {
+            subs.push(tx);
+        }
+        rx
     }
 
     pub fn activate(&self, key: &str, x: i32, y: i32) {
@@ -120,12 +140,20 @@ impl TrayService {
         });
     }
 
-    pub fn context_menu(&self, key: &str, x: i32, y: i32) {
+    pub fn context_menu(
+        &self,
+        key: &str,
+        x: i32,
+        y: i32,
+    ) -> futures::channel::oneshot::Receiver<TrayMenu> {
+        let (tx, rx) = futures::channel::oneshot::channel();
         let _ = self.action_tx.send(TrayAction::ContextMenu {
             key: key.to_string(),
             x,
             y,
+            reply: tx,
         });
+        rx
     }
 
     pub fn menu_click(&self, key: &str, id: i32) {
@@ -211,7 +239,7 @@ fn split_item_key(key: &str) -> (String, String) {
 
 async fn run_tray_loop(
     shared_items: Arc<Mutex<Vec<TrayItem>>>,
-    pending_menu: Arc<Mutex<Option<TrayMenu>>>,
+    item_subscribers: Arc<Mutex<Vec<futures::channel::mpsc::UnboundedSender<Vec<TrayItem>>>>>,
     mut action_rx: mpsc::UnboundedReceiver<TrayAction>,
 ) -> Result<()> {
     let watcher_items = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -257,7 +285,7 @@ async fn run_tray_loop(
                         item_map.insert(key, item);
                     }
                 }
-                publish_items(&shared_items, &item_map);
+                publish_items(&shared_items, &item_subscribers, &item_map);
             }
         }
     }
@@ -279,13 +307,13 @@ async fn run_tray_loop(
                     WatcherEvent::RegisterItem(key) => {
                         if let Some(item) = fetch_tray_item(&conn, &key).await {
                             item_map.insert(key, item);
-                            publish_items(&shared_items, &item_map);
+                            publish_items(&shared_items, &item_subscribers, &item_map);
                         }
                     }
                 }
             }
             Some(action) = action_rx.recv() => {
-                handle_action(&conn, &item_map, &pending_menu, action).await;
+                handle_action(&conn, &item_map, action).await;
             }
             Some(msg) = name_owner_stream.next() => {
                 if let Ok((name, _old_owner, new_owner)) = msg.body().deserialize::<(String, String, String)>() {
@@ -296,7 +324,7 @@ async fn run_tray_loop(
                             items.retain(|k| split_item_key(k).0 != name);
                         }
                         if item_map.len() != before {
-                            publish_items(&shared_items, &item_map);
+                            publish_items(&shared_items, &item_subscribers, &item_map);
                         }
                     }
                 }
@@ -308,7 +336,11 @@ async fn run_tray_loop(
     Ok(())
 }
 
-fn publish_items(shared_items: &Arc<Mutex<Vec<TrayItem>>>, item_map: &HashMap<String, TrayItem>) {
+fn publish_items(
+    shared_items: &Arc<Mutex<Vec<TrayItem>>>,
+    item_subscribers: &Arc<Mutex<Vec<futures::channel::mpsc::UnboundedSender<Vec<TrayItem>>>>>,
+    item_map: &HashMap<String, TrayItem>,
+) {
     let mut items: Vec<TrayItem> = item_map
         .values()
         .filter(|i| i.status != "Passive")
@@ -316,14 +348,16 @@ fn publish_items(shared_items: &Arc<Mutex<Vec<TrayItem>>>, item_map: &HashMap<St
         .collect();
     items.sort_by(|a, b| a.key.cmp(&b.key));
     if let Ok(mut guard) = shared_items.lock() {
-        *guard = items;
+        *guard = items.clone();
+    }
+    if let Ok(mut subs) = item_subscribers.lock() {
+        subs.retain(|tx| tx.unbounded_send(items.clone()).is_ok());
     }
 }
 
 async fn handle_action(
     conn: &Connection,
     item_map: &HashMap<String, TrayItem>,
-    pending_menu: &Arc<Mutex<Option<TrayMenu>>>,
     action: TrayAction,
 ) {
     match action {
@@ -333,20 +367,18 @@ async fn handle_action(
         TrayAction::SecondaryActivate { key, x, y } => {
             call_item_method(conn, item_map, &key, "SecondaryActivate", x, y).await;
         }
-        TrayAction::ContextMenu { key, x, y } => {
+        TrayAction::ContextMenu { key, x, y, reply } => {
             if let Some(item) = item_map.get(&key) {
                 if let Some(menu_path) = &item.menu_path {
                     if let Some(menu_items) =
                         fetch_dbusmenu_layout(conn, &item.bus_name, menu_path).await
                     {
                         if !menu_items.is_empty() {
-                            if let Ok(mut guard) = pending_menu.lock() {
-                                *guard = Some(TrayMenu {
-                                    key,
-                                    x: x as f32,
-                                    items: menu_items,
-                                });
-                            }
+                            let _ = reply.send(TrayMenu {
+                                key,
+                                x: x as f32,
+                                items: menu_items,
+                            });
                             return;
                         }
                     }
@@ -506,21 +538,78 @@ async fn fetch_tray_item(conn: &Connection, key: &str) -> Option<TrayItem> {
     .await
     .ok()?;
 
-    let title = get_string_prop(&props, "Title").await.unwrap_or_default();
-    let id = get_string_prop(&props, "Id").await.unwrap_or_default();
-    let icon_name = get_string_prop(&props, "IconName").await.unwrap_or_default();
-    let icon_theme_path = get_string_prop(&props, "IconThemePath")
-        .await
-        .unwrap_or_default();
-    let status = get_string_prop(&props, "Status")
-        .await
-        .unwrap_or_else(|| "Active".to_string());
-    let menu_path = get_object_path_prop(&props, "Menu").await;
+    // Fetch all properties in a single D-Bus round-trip; fall back to individual Gets if unsupported.
+    let all_props: Option<HashMap<String, OwnedValue>> =
+        props.call("GetAll", &(ITEM_INTERFACE,)).await.ok();
+
+    let (title, id, icon_name, icon_theme_path, status, menu_path, pixmap_val) =
+        if let Some(mut map) = all_props {
+            let get_str = |map: &HashMap<String, OwnedValue>, k: &str| -> String {
+                map.get(k)
+                    .and_then(|v| v.downcast_ref::<&str>().ok().map(ToOwned::to_owned))
+                    .unwrap_or_default()
+            };
+            let title = get_str(&map, "Title");
+            let id = get_str(&map, "Id");
+            let icon_name = get_str(&map, "IconName");
+            let icon_theme_path = get_str(&map, "IconThemePath");
+            let status = {
+                let s = get_str(&map, "Status");
+                if s.is_empty() {
+                    "Active".to_string()
+                } else {
+                    s
+                }
+            };
+            let menu_path = map
+                .remove("Menu")
+                .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v).ok())
+                .and_then(|p| {
+                    let s = p.as_str();
+                    if s.is_empty() || s == "/" {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                });
+            let pixmap_val = map.remove("IconPixmap");
+            (
+                title,
+                id,
+                icon_name,
+                icon_theme_path,
+                status,
+                menu_path,
+                pixmap_val,
+            )
+        } else {
+            let (title, id, icon_name, icon_theme_path, status, menu_path) = futures::join!(
+                get_string_prop(&props, "Title"),
+                get_string_prop(&props, "Id"),
+                get_string_prop(&props, "IconName"),
+                get_string_prop(&props, "IconThemePath"),
+                get_string_prop(&props, "Status"),
+                get_object_path_prop(&props, "Menu"),
+            );
+            (
+                title.unwrap_or_default(),
+                id.unwrap_or_default(),
+                icon_name.unwrap_or_default(),
+                icon_theme_path.unwrap_or_default(),
+                status.unwrap_or_else(|| "Active".to_string()),
+                menu_path,
+                None,
+            )
+        };
 
     let display_title = if !title.is_empty() { title } else { id };
     let icon_path = resolve_icon_path(&icon_name, &icon_theme_path);
     let icon_pixmap = if icon_path.is_none() {
-        get_icon_pixmap(&props).await
+        if let Some(val) = pixmap_val {
+            decode_icon_pixmap(val)
+        } else {
+            get_icon_pixmap(&props).await
+        }
     } else {
         None
     };
@@ -560,6 +649,10 @@ async fn get_icon_pixmap(props: &Proxy<'_>) -> Option<Arc<RenderImage>> {
         .call("Get", &(ITEM_INTERFACE, "IconPixmap"))
         .await
         .ok()?;
+    decode_icon_pixmap(val)
+}
+
+fn decode_icon_pixmap(val: OwnedValue) -> Option<Arc<RenderImage>> {
     let pixmaps: Vec<(i32, i32, Vec<u8>)> = val.try_into().ok()?;
     let (width, height, argb) = pixmaps
         .into_iter()

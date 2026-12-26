@@ -28,32 +28,85 @@ use crate::ui::hardware_window::{
 use crate::ui::time_window::{
     spawn_timer_sound_loop, stop_timer_sound, TimeWidget, TimerState, TIME_WIDGET_WIDTH,
 };
+use crate::ui::popup::{
+    build_popup_window_options, left_aligned_placement, right_aligned_placement, PopupCorners,
+    PopupHorizontal, PopupLifecycle, PopupWindowSpec,
+};
 use crate::ui::updates_window::{UpdatesState, UpdatesWidget, UPDATES_WIDGET_WIDTH};
 use crate::ui::wifi_window::WifiWidget;
 use crate::ui::window::BluetoothWidget;
-use crate::ui::{
-    close_ease, macos_swipe_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION,
-};
+use crate::ui::{close_ease, macos_swipe_ease};
 use crate::wifi::WifiService;
 
 const BAR_HEIGHT: f32 = 28.0;
 
-/// Single source of truth for popup widgets that participate in topbar
-/// swipe-down opening and pill-bounds tracking. When adding a new popup widget,
-/// add its module id here and wire its window handle into `notify_swipe_widget`,
-/// `close_swipe_widget`, and the `match target` dispatch below.
-const SWIPEABLE_WIDGETS: &[&str] = &[
-    "appmenu",
-    "language",
-    "network",
-    "bluetooth",
-    "hardware",
-    "clock",
-    "updates",
-    "audio",
-    "battery",
-    "exit",
-];
+/// Single exhaustive source of truth for popup widgets that participate in
+/// topbar swipe-down opening and pill-bounds tracking. Adding a variant here
+/// causes the compiler to require wiring it into notify, close, and swipe open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PopupKind {
+    AppMenu,
+    Language,
+    Network,
+    Bluetooth,
+    Hardware,
+    Clock,
+    Updates,
+    Audio,
+    Battery,
+    Exit,
+}
+
+impl PopupKind {
+    const ALL: [Self; 10] = [
+        Self::AppMenu,
+        Self::Language,
+        Self::Network,
+        Self::Bluetooth,
+        Self::Hardware,
+        Self::Clock,
+        Self::Updates,
+        Self::Audio,
+        Self::Battery,
+        Self::Exit,
+    ];
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::AppMenu => "appmenu",
+            Self::Language => "language",
+            Self::Network => "network",
+            Self::Bluetooth => "bluetooth",
+            Self::Hardware => "hardware",
+            Self::Clock => "clock",
+            Self::Updates => "updates",
+            Self::Audio => "audio",
+            Self::Battery => "battery",
+            Self::Exit => "exit",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+}
+
+fn track_pill_bounds(
+    kind: PopupKind,
+    pill_bounds: Arc<Mutex<HashMap<PopupKind, Bounds<gpui::Pixels>>>>,
+) -> impl IntoElement {
+    div().absolute().inset_0().child(
+        gpui::canvas(
+            move |bounds, _, _| {
+                if let Ok(mut map) = pill_bounds.lock() {
+                    map.insert(kind, bounds);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full(),
+    )
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct ElementPosition {
@@ -67,6 +120,7 @@ struct ElementPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkspaceInfo {
+    id: u64,
     idx: u64,
     is_focused: bool,
     is_urgent: bool,
@@ -103,14 +157,16 @@ pub struct TopBar {
     hardware_history: HardwareHistory,
     bar_width: f32,
     positions: HashMap<String, ElementPosition>,
-    pill_bounds: Arc<Mutex<HashMap<&'static str, Bounds<gpui::Pixels>>>>,
+    pill_bounds: Arc<Mutex<HashMap<PopupKind, Bounds<gpui::Pixels>>>>,
     prev_cpu: Option<(u64, u64)>,
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     battery_window: Option<WindowHandle<BatteryWidget>>,
     language_window: Option<WindowHandle<LanguageWidget>>,
     launcher_window: Option<WindowHandle<LauncherWidget>>,
-    launcher_apps: Vec<crate::launcher::AppEntry>,
+    launcher_apps: Vec<Arc<crate::launcher::AppEntry>>,
+    keyboard_layouts: Vec<String>,
+    keyboard_layout_idx: usize,
     power_window: Option<WindowHandle<PowerWidget>>,
     sound_window: Option<WindowHandle<SoundWidget>>,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
@@ -127,7 +183,7 @@ pub struct TopBar {
     wifi_window: Option<WindowHandle<WifiWidget>>,
     wifi_service: Arc<Mutex<WifiService>>,
     swipe_start: Option<(f32, f32, Instant)>,
-    swipe_target: Option<&'static str>,
+    swipe_target: Option<PopupKind>,
     swipe_suppressed_click: bool,
     config: Config,
 }
@@ -141,9 +197,16 @@ impl TopBar {
         config: Config,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_tray_items = tray_service.as_ref().map(|t| t.items()).unwrap_or_default();
+        let bt_adapter_path = bluetooth_service
+            .lock()
+            .ok()
+            .map(|s| s.adapter_object_path());
+
         let this = Self {
             state: BarState {
-                clock: read_clock(),
+                clock: crate::sysmon::read_local_clock(),
+                tray_items: initial_tray_items,
                 ..Default::default()
             },
             hardware_expanded: false,
@@ -160,6 +223,8 @@ impl TopBar {
             language_window: None,
             launcher_window: None,
             launcher_apps: Vec::new(),
+            keyboard_layouts: Vec::new(),
+            keyboard_layout_idx: 0,
             power_window: None,
             sound_window: None,
             updates_window: None,
@@ -181,119 +246,213 @@ impl TopBar {
             config,
         };
 
-        // Instant niri keyboard layout and workspace updates via event-stream
+        // Instant niri keyboard layout and workspace updates directly over the Niri Unix socket
+        // (zero subprocesses, in-memory workspace state updates).
         {
             enum NiriEvent {
-                Language(String, usize),
+                Layouts {
+                    names: Vec<String>,
+                    idx: usize,
+                    flag: String,
+                },
+                LayoutSwitched {
+                    idx: usize,
+                    flag: String,
+                },
                 Workspaces(Vec<WorkspaceInfo>),
             }
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<NiriEvent>();
-            std::thread::spawn(move || {
-                use std::io::{BufRead, BufReader};
-                let mut child = match niri_cmd()
-                    .args(["msg", "--json", "event-stream"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(_) => return,
-                };
-                let Some(stdout) = child.stdout.take() else {
-                    return;
-                };
-                let mut names: Vec<String> = Vec::new();
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-                        continue;
-                    };
-                    if let Some(kl) = val
-                        .get("KeyboardLayoutsChanged")
-                        .and_then(|v| v.get("keyboard_layouts"))
-                    {
-                        names = kl
-                            .get("names")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let idx = kl
-                            .get("current_idx")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as usize;
-                        if let Some(name) = names.get(idx) {
-                            if tx
-                                .unbounded_send(NiriEvent::Language(layout_name_to_flag(name), idx))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    } else if let Some(idx) = val
-                        .get("KeyboardLayoutSwitched")
-                        .and_then(|v| v.get("idx"))
-                        .and_then(|v| v.as_u64())
-                    {
-                        let idx = idx as usize;
-                        if let Some(name) = names.get(idx) {
-                            let blocked = crate::language::load_blocked_languages();
-                            if blocked.contains(name) {
-                                let state = crate::language::KeyboardLayoutState {
+            let _ = std::thread::Builder::new()
+                .name("tybar-niri".to_string())
+                .spawn(move || {
+                    use std::io::{BufRead, BufReader, Write};
+
+                    let process_line = |line: &str,
+                                            names: &mut Vec<String>,
+                                            workspaces: &mut Vec<WorkspaceInfo>|
+                     -> bool {
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+                            return true;
+                        };
+                        if let Some(kl) = val
+                            .get("KeyboardLayoutsChanged")
+                            .and_then(|v| v.get("keyboard_layouts"))
+                        {
+                            *names = kl
+                                .get("names")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let idx = kl
+                                .get("current_idx")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize;
+                            let flag = names
+                                .get(idx)
+                                .map(|n| layout_name_to_flag(n))
+                                .unwrap_or_else(|| "??".to_string());
+                            return tx
+                                .unbounded_send(NiriEvent::Layouts {
                                     names: names.clone(),
-                                    current_idx: idx,
-                                };
-                                if let Some(next_idx) =
-                                    crate::language::find_next_unblocked(&state, &blocked, true)
-                                {
-                                    if next_idx != idx {
-                                        crate::language::switch_to_layout_index(next_idx);
-                                        continue;
+                                    idx,
+                                    flag,
+                                })
+                                .is_ok();
+                        } else if let Some(idx) = val
+                            .get("KeyboardLayoutSwitched")
+                            .and_then(|v| v.get("idx"))
+                            .and_then(|v| v.as_u64())
+                        {
+                            let idx = idx as usize;
+                            if let Some(name) = names.get(idx) {
+                                let blocked = crate::language::load_blocked_languages();
+                                if blocked.contains(name) {
+                                    let state = crate::language::KeyboardLayoutState {
+                                        names: names.clone(),
+                                        current_idx: idx,
+                                    };
+                                    if let Some(next_idx) =
+                                        crate::language::find_next_unblocked(&state, &blocked, true)
+                                    {
+                                        if next_idx != idx {
+                                            crate::language::switch_to_layout_index(next_idx);
+                                            return true;
+                                        }
+                                    }
+                                }
+                                return tx
+                                    .unbounded_send(NiriEvent::LayoutSwitched {
+                                        idx,
+                                        flag: layout_name_to_flag(name),
+                                    })
+                                    .is_ok();
+                            }
+                        } else if let Some(arr) = val
+                            .get("WorkspacesChanged")
+                            .and_then(|v| v.get("workspaces"))
+                            .and_then(|v| v.as_array())
+                        {
+                            *workspaces = parse_niri_workspaces(arr);
+                            return tx
+                                .unbounded_send(NiriEvent::Workspaces(workspaces.clone()))
+                                .is_ok();
+                        } else if let Some(ev) = val.get("WorkspaceActivated") {
+                            if let Some(id) = ev.get("id").and_then(|v| v.as_u64()) {
+                                let focused = ev
+                                    .get("focused")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
+                                if focused {
+                                    for w in workspaces.iter_mut() {
+                                        w.is_focused = w.id == id;
+                                    }
+                                    return tx
+                                        .unbounded_send(NiriEvent::Workspaces(workspaces.clone()))
+                                        .is_ok();
+                                }
+                            }
+                        } else if let Some(ev) = val.get("WorkspaceActiveWindowChanged") {
+                            if let Some(ws_id) = ev.get("workspace_id").and_then(|v| v.as_u64()) {
+                                let has_win = ev
+                                    .get("active_window_id")
+                                    .map(|v| !v.is_null())
+                                    .unwrap_or(false);
+                                if let Some(w) = workspaces.iter_mut().find(|w| w.id == ws_id) {
+                                    if w.has_windows != has_win {
+                                        w.has_windows = has_win;
+                                        return tx
+                                            .unbounded_send(NiriEvent::Workspaces(
+                                                workspaces.clone(),
+                                            ))
+                                            .is_ok();
                                     }
                                 }
                             }
-                            if tx
-                                .unbounded_send(NiriEvent::Language(layout_name_to_flag(name), idx))
-                                .is_err()
-                            {
+                        } else if let Some(ev) = val.get("WorkspaceUrgencyChanged") {
+                            if let Some(ws_id) = ev.get("id").and_then(|v| v.as_u64()) {
+                                let urgent =
+                                    ev.get("urgent").and_then(|v| v.as_bool()).unwrap_or(false);
+                                if let Some(w) = workspaces.iter_mut().find(|w| w.id == ws_id) {
+                                    if w.is_urgent != urgent {
+                                        w.is_urgent = urgent;
+                                        return tx
+                                            .unbounded_send(NiriEvent::Workspaces(
+                                                workspaces.clone(),
+                                            ))
+                                            .is_ok();
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    };
+
+                    let mut names: Vec<String> = Vec::new();
+                    let mut workspaces: Vec<WorkspaceInfo> = Vec::new();
+
+                    if let Some(mut stream) = crate::language::connect_niri_socket() {
+                        if stream.write_all(b"\"EventStream\"\n").is_ok()
+                            && stream.flush().is_ok()
+                        {
+                            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                                if !process_line(&line, &mut names, &mut workspaces) {
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+                    }
+
+                    // Fallback to `niri msg --json event-stream` if direct socket connect failed.
+                    let mut child = match niri_cmd()
+                        .args(["msg", "--json", "event-stream"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    if let Some(stdout) = child.stdout.take() {
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            if !process_line(&line, &mut names, &mut workspaces) {
                                 break;
                             }
                         }
-                    } else if let Some(arr) = val
-                        .get("WorkspacesChanged")
-                        .and_then(|v| v.get("workspaces"))
-                        .and_then(|v| v.as_array())
-                    {
-                        if tx
-                            .unbounded_send(NiriEvent::Workspaces(parse_niri_workspaces(arr)))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    } else if val.get("WorkspaceActivated").is_some()
-                        || val.get("WorkspaceActiveWindowChanged").is_some()
-                        || val.get("WorkspaceUrgencyChanged").is_some()
-                    {
-                        if tx
-                            .unbounded_send(NiriEvent::Workspaces(read_niri_workspaces()))
-                            .is_err()
-                        {
-                            break;
-                        }
                     }
-                }
-                let _ = child.kill();
-            });
+                    let _ = child.kill();
+                });
 
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
                 while let Some(event) = rx.next().await {
                     let ok = this
                         .update(cx, |this, cx| match event {
-                            NiriEvent::Language(flag, idx) => {
+                            NiriEvent::Layouts { names, idx, flag } => {
+                                this.keyboard_layouts = names;
+                                this.keyboard_layout_idx = idx;
+                                if this.state.language != flag {
+                                    this.state.language = flag;
+                                    cx.notify();
+                                }
+                                if let Some(handle) = &this.language_window {
+                                    if handle
+                                        .update(cx, |w, _, cx| {
+                                            w.set_current_idx(idx, cx);
+                                        })
+                                        .is_err()
+                                    {
+                                        this.language_window = None;
+                                    }
+                                }
+                            }
+                            NiriEvent::LayoutSwitched { idx, flag } => {
+                                this.keyboard_layout_idx = idx;
                                 if this.state.language != flag {
                                     this.state.language = flag;
                                     cx.notify();
@@ -325,34 +484,103 @@ impl TopBar {
             .detach();
         }
 
-        // Instant volume updates via `pactl subscribe`
+        // Instant NetworkManager + BlueZ status over a single system D-Bus connection (zero subprocesses)
         {
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(u32, bool)>();
-            std::thread::spawn(move || {
-                use std::io::{BufRead, BufReader};
-                let mut child = match Command::new("pactl")
-                    .arg("subscribe")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(_) => return,
-                };
-                let Some(stdout) = child.stdout.take() else {
-                    return;
-                };
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if line.contains("on sink ") || line.contains("on server") {
-                        let vol = read_volume();
-                        if tx.unbounded_send(vol).is_err() {
-                            break;
-                        }
+            let mut sys_rx = crate::sysmon::spawn_system_bus_monitor(bt_adapter_path);
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while let Some(event) = sys_rx.next().await {
+                    let ok = this
+                        .update(cx, |this, cx| match event {
+                            crate::sysmon::SystemBusEvent::Network {
+                                name,
+                                connected,
+                                signal,
+                            } => {
+                                if this.state.network != name
+                                    || this.state.network_connected != connected
+                                    || this.state.network_signal != signal
+                                {
+                                    this.state.network = name;
+                                    this.state.network_connected = connected;
+                                    this.state.network_signal = signal;
+                                    cx.notify();
+                                }
+                            }
+                            crate::sysmon::SystemBusEvent::BluetoothPowered(powered) => {
+                                let next = if powered { "on" } else { "off" };
+                                if this.state.bt_status != next {
+                                    this.state.bt_status = next.to_string();
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
                     }
                 }
-                let _ = child.kill();
-            });
+            })
+            .detach();
+        }
+
+        // Event-driven system tray updates (zero polling)
+        if let Some(tray) = &this.tray_service {
+            let mut tray_rx = tray.subscribe_items();
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while let Some(items) = tray_rx.next().await {
+                    let ok = this
+                        .update(cx, |this, cx| {
+                            this.state.tray_items = items;
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Instant volume updates via `pactl subscribe` (initial read + event-driven only; zero idle polling)
+        {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(u32, bool)>();
+            let _ = std::thread::Builder::new()
+                .name("tybar-audio".to_string())
+                .spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    let mut last_vol = read_volume();
+                    if tx.unbounded_send(last_vol).is_err() {
+                        return;
+                    }
+                    let mut child = match Command::new("pactl")
+                        .arg("subscribe")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    let Some(stdout) = child.stdout.take() else {
+                        return;
+                    };
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        if line.contains("on sink ") || line.contains("on server") {
+                            let vol = read_volume();
+                            if vol != last_vol {
+                                last_vol = vol;
+                                if tx.unbounded_send(vol).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                });
 
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
@@ -374,24 +602,23 @@ impl TopBar {
             .detach();
         }
 
-        // Fast poll (1s, immediate first run): clock, niri workspaces/layout, volume, cpu/mem
+        // Lightweight 1s local tick (ZERO subprocesses, ZERO idle redraws):
+        // Updates local clock via jiff, ticks quick timer, samples /proc/stat & /proc/meminfo
+        // for hardware history, and notifies TopBar ONLY when a visible field actually changed.
         let initial_prev_cpu = this.prev_cpu;
         cx.spawn(async move |this, cx| {
             let mut prev_cpu = initial_prev_cpu;
             let mut first = true;
             loop {
                 let poll_start = Instant::now();
-                let (clock, workspaces, language, (vol, muted), cpu_pct, mem_pct, next_prev) = cx
+                let (clock, cpu_pct, mem_pct, next_prev) = cx
                     .background_executor()
                     .spawn(async move {
-                        let clock = read_clock();
-                        let workspaces = read_niri_workspaces();
-                        let language = read_niri_language();
-                        let vol = read_volume();
+                        let clock = crate::sysmon::read_local_clock();
                         let mut p = prev_cpu;
                         let cpu_pct = read_cpu_usage(&mut p);
                         let mem_pct = read_mem_usage();
-                        (clock, workspaces, language, vol, cpu_pct, mem_pct, p)
+                        (clock, cpu_pct, mem_pct, p)
                     })
                     .await;
                 if first {
@@ -405,7 +632,13 @@ impl TopBar {
                 prev_cpu = next_prev;
                 let ok = this
                     .update(cx, |this, cx| {
-                        this.state.clock = clock;
+                        let mut bar_dirty = false;
+
+                        if this.state.clock != clock {
+                            this.state.clock = clock;
+                            bar_dirty = true;
+                        }
+
                         let timer_finished = this
                             .timer_state
                             .lock()
@@ -422,30 +655,50 @@ impl TopBar {
                             }
                             this.timer_alerting = true;
                             this.open_time_widget_pinned(cx);
+                            bar_dirty = true;
                         }
-                        this.state.workspaces = workspaces;
-                        this.state.language = language;
-                        this.state.volume_pct = vol;
-                        this.state.volume_muted = muted;
+
+                        let hw_changed =
+                            this.state.cpu_pct != cpu_pct || this.state.mem_pct != mem_pct;
                         this.state.cpu_pct = cpu_pct;
                         this.state.mem_pct = mem_pct;
-                        this.hardware_history.push(
-                            cpu_pct,
-                            mem_pct,
-                            &this.state.power_watts,
-                        );
+                        this.hardware_history
+                            .push(cpu_pct, mem_pct, &this.state.power_watts);
+                        if this.hardware_expanded && hw_changed {
+                            bar_dirty = true;
+                        }
+
                         if let Some(handle) = &this.hw_window {
                             let snapshot = this.hardware_snapshot();
                             let history = this.hardware_history.clone();
-                            let _ = handle.update(cx, |w, _, cx| {
-                                w.update_stats(snapshot, history, cx);
-                            });
+                            if handle
+                                .update(cx, |w, _, cx| {
+                                    w.update_stats(snapshot, history, cx);
+                                })
+                                .is_err()
+                            {
+                                this.hw_window = None;
+                            }
                         }
+
+                        // Sync updates count if an in-widget check/upgrade changed it.
+                        if let Ok(guard) = this.updates_state.lock() {
+                            if guard.fetched {
+                                let count = guard.updates.len() as u32;
+                                if this.state.updates != count {
+                                    this.state.updates = count;
+                                    bar_dirty = true;
+                                }
+                            }
+                            if this.updates_window.is_none() && guard.needs_attention() {
+                                bar_dirty = true;
+                            }
+                        }
+
                         this.prev_cpu = prev_cpu;
-                        if let Some(tray) = &this.tray_service {
-                            this.state.tray_items = tray.items();
+                        if bar_dirty {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .is_ok();
                 if !ok {
@@ -458,22 +711,21 @@ impl TopBar {
         })
         .detach();
 
-        // Medium poll (5s, immediate first run): network, battery, power, disk, bluetooth
+        // Lightweight 5s sysfs/statvfs poll (ZERO subprocesses, ZERO idle redraws unless changed):
+        // battery, power watts, root disk usage.
         cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
                 let poll_start = Instant::now();
-                let ((net, connected, signal), bt_status, (pct, charging, plugged), disk_pct, power_watts) =
-                    cx.background_executor()
-                        .spawn(async move {
-                            let net = read_network();
-                            let bt = read_bluetooth_status();
-                            let bat = read_battery();
-                            let disk = read_disk_usage();
-                            let power = read_power_watts();
-                            (net, bt, bat, disk, power)
-                        })
-                        .await;
+                let ((pct, charging, plugged), disk_pct, power_watts) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bat = crate::battery::read_battery_sysfs();
+                        let disk = crate::sysmon::read_root_disk_stats().2;
+                        let power = crate::battery::read_power_watts_sysfs();
+                        (bat, disk, power)
+                    })
+                    .await;
                 if first {
                     println!(
                         "[SPEED] first slow poll took {:.2?} (t+{:.2?})",
@@ -484,16 +736,19 @@ impl TopBar {
                 }
                 let ok = this
                     .update(cx, |this, cx| {
-                        this.state.network = net;
-                        this.state.network_connected = connected;
-                        this.state.network_signal = signal;
-                        this.state.bt_status = bt_status;
+                        let bat_changed = this.state.battery_pct != pct
+                            || this.state.battery_charging != charging
+                            || this.state.battery_plugged != plugged;
+                        let hw_changed = this.state.disk_pct != disk_pct
+                            || this.state.power_watts != power_watts;
                         this.state.battery_pct = pct;
                         this.state.battery_charging = charging;
                         this.state.battery_plugged = plugged;
                         this.state.disk_pct = disk_pct;
                         this.state.power_watts = power_watts;
-                        cx.notify();
+                        if bat_changed || (this.hardware_expanded && hw_changed) {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !ok {
@@ -510,7 +765,7 @@ impl TopBar {
         cx.spawn(async move |_this, cx| loop {
             cx.background_executor()
                 .spawn(async move {
-                    let (pct, _, _) = read_battery();
+                    let (pct, _, _) = crate::battery::read_battery_sysfs();
                     crate::battery::append_sample(pct);
                 })
                 .await;
@@ -520,23 +775,34 @@ impl TopBar {
         })
         .detach();
 
-        // Updates poll (60s)
+        // Updates poll (15m, immediate first run; shares parsed list with UpdatesWidget)
+        let updates_state_for_poll = this.updates_state.clone();
         cx.spawn(async move |this, cx| loop {
-            let count = cx
+            let list = cx
                 .background_executor()
-                .spawn(async move { read_updates_count() })
+                .spawn(async move { crate::ui::updates_window::fetch_pending_updates() })
                 .await;
+            let count = list.len() as u32;
+            if let Ok(mut guard) = updates_state_for_poll.lock() {
+                if matches!(guard.phase, crate::ui::updates_window::UpdatePhase::Idle) {
+                    guard.updates = list;
+                    guard.fetched = true;
+                    guard.bump();
+                }
+            }
             let ok = this
                 .update(cx, |this, cx| {
-                    this.state.updates = count;
-                    cx.notify();
+                    if this.state.updates != count {
+                        this.state.updates = count;
+                        cx.notify();
+                    }
                 })
                 .is_ok();
             if !ok {
                 break;
             }
             cx.background_executor()
-                .timer(Duration::from_secs(60))
+                .timer(Duration::from_secs(900))
                 .await;
         })
         .detach();
@@ -544,9 +810,9 @@ impl TopBar {
         this
     }
 
-    fn notify_swipe_widget(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
+    fn notify_swipe_widget(&mut self, target: PopupKind, cx: &mut Context<Self>) -> bool {
         match target {
-            "network" => {
+            PopupKind::Network => {
                 if let Some(h) = &self.wifi_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -554,7 +820,7 @@ impl TopBar {
                     self.wifi_window = None;
                 }
             }
-            "bluetooth" => {
+            PopupKind::Bluetooth => {
                 if let Some(h) = &self.bt_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -562,7 +828,7 @@ impl TopBar {
                     self.bt_window = None;
                 }
             }
-            "hardware" => {
+            PopupKind::Hardware => {
                 if let Some(h) = &self.hw_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -570,7 +836,7 @@ impl TopBar {
                     self.hw_window = None;
                 }
             }
-            "clock" => {
+            PopupKind::Clock => {
                 if let Some(h) = &self.time_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -578,7 +844,7 @@ impl TopBar {
                     self.time_window = None;
                 }
             }
-            "updates" => {
+            PopupKind::Updates => {
                 if let Some(h) = &self.updates_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -586,7 +852,7 @@ impl TopBar {
                     self.updates_window = None;
                 }
             }
-            "battery" => {
+            PopupKind::Battery => {
                 if let Some(h) = &self.battery_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -594,7 +860,7 @@ impl TopBar {
                     self.battery_window = None;
                 }
             }
-            "appmenu" => {
+            PopupKind::AppMenu => {
                 if let Some(h) = &self.launcher_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -602,7 +868,7 @@ impl TopBar {
                     self.launcher_window = None;
                 }
             }
-            "language" => {
+            PopupKind::Language => {
                 if let Some(h) = &self.language_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -610,7 +876,7 @@ impl TopBar {
                     self.language_window = None;
                 }
             }
-            "exit" => {
+            PopupKind::Exit => {
                 if let Some(h) = &self.power_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -618,7 +884,7 @@ impl TopBar {
                     self.power_window = None;
                 }
             }
-            "audio" => {
+            PopupKind::Audio => {
                 if let Some(h) = &self.sound_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
                         return true;
@@ -626,68 +892,95 @@ impl TopBar {
                     self.sound_window = None;
                 }
             }
-            _ => {}
         }
         false
     }
 
-    fn close_swipe_widget(&mut self, target: &str, cx: &mut Context<Self>) {
+    fn close_swipe_widget(&mut self, target: PopupKind, cx: &mut Context<Self>) {
         match target {
-            "network" => {
+            PopupKind::Network => {
                 if let Some(h) = self.wifi_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "bluetooth" => {
+            PopupKind::Bluetooth => {
                 if let Some(h) = self.bt_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "hardware" => {
+            PopupKind::Hardware => {
                 if let Some(h) = self.hw_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "clock" => {
+            PopupKind::Clock => {
                 if let Some(h) = self.time_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "updates" => {
+            PopupKind::Updates => {
                 if let Some(h) = self.updates_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "battery" => {
+            PopupKind::Battery => {
                 if let Some(h) = self.battery_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "appmenu" => {
+            PopupKind::AppMenu => {
                 if let Some(h) = self.launcher_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "language" => {
+            PopupKind::Language => {
                 if let Some(h) = self.language_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "exit" => {
+            PopupKind::Exit => {
                 if let Some(h) = self.power_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            "audio" => {
+            PopupKind::Audio => {
                 if let Some(h) = self.sound_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
-            _ => {}
         }
     }
 
-    fn record_position(&mut self, name: &str, event: &MouseDownEvent) -> ElementPosition {
+    fn open_swipe_widget(
+        &mut self,
+        target: PopupKind,
+        synth_event: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notify_swipe_widget(target, cx) {
+            return;
+        }
+        match target {
+            PopupKind::AppMenu => self.toggle_launcher_widget(cx),
+            PopupKind::Language => self.toggle_language_widget(synth_event, cx),
+            PopupKind::Network => self.toggle_wifi_widget(synth_event, window, cx),
+            PopupKind::Bluetooth => self.toggle_bluetooth_widget(synth_event, window, cx),
+            PopupKind::Hardware => self.toggle_hardware_widget(synth_event, cx),
+            PopupKind::Clock => self.toggle_time_widget(synth_event, cx),
+            PopupKind::Updates => self.toggle_updates_widget(synth_event, cx),
+            PopupKind::Battery => self.toggle_battery_widget(synth_event, window, cx),
+            PopupKind::Exit => self.toggle_power_widget(synth_event, cx),
+            PopupKind::Audio => self.toggle_sound_widget(synth_event, window, cx),
+        }
+    }
+
+    fn record_position(
+        &mut self,
+        name: &str,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) -> ElementPosition {
         let click_x = event.position.x.as_f32();
         let click_y = event.position.y.as_f32();
         let pos = ElementPosition {
@@ -699,7 +992,12 @@ impl TopBar {
             right_distance: (self.bar_width - click_x).max(0.0),
         };
         self.positions.insert(name.to_string(), pos.clone());
-        write_positions_file(&self.positions);
+        let snapshot = self.positions.clone();
+        cx.background_executor()
+            .spawn(async move {
+                write_positions_file(&snapshot);
+            })
+            .detach();
         pos
     }
 
@@ -720,46 +1018,59 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("bluetooth", event);
+        let pos = self.record_position("bluetooth", event, cx);
         let bluetooth_service = self.bluetooth_service.clone();
         let bt_enabled = self.config.enable_bluetooth_functionality;
-        let (powered, devices) = bluetooth_service
-            .lock()
-            .map(|service| (service.is_powered(), service.get_devices()))
-            .unwrap_or((false, Vec::new()));
-        let content_width = crate::bluetooth_widget_width(&devices, window);
-        let width = content_width + 72.0;
-        let raw_right_margin = pos.right_distance - width / 2.0;
-        let flush_right = raw_right_margin <= 0.0;
-        let right_margin = raw_right_margin.max(0.0).round();
-        let options = crate::build_bluetooth_window_options(
-            &self.config,
-            cx,
-            Some(right_margin),
-            flush_right,
-            devices.len(),
-            content_width,
-        );
 
-        let open_task = cx.open_window(options, move |window, cx| {
-            let bluetooth_service = bluetooth_service.clone();
-            cx.new(move |cx| {
-                BluetoothWidget::new(
-                    window,
+        cx.spawn_in(window, async move |this, cx| {
+            let service_for_bg = bluetooth_service.clone();
+            let (powered, devices) = cx
+                .background_executor()
+                .spawn(async move {
+                    service_for_bg
+                        .lock()
+                        .map(|service| (service.is_powered(), service.get_devices()))
+                        .unwrap_or((false, Vec::new()))
+                })
+                .await;
+
+            let open_task = this.update_in(cx, |this, window, cx| {
+                if this.bt_window.is_some() {
+                    return None;
+                }
+                let content_width = crate::bluetooth_widget_width(&devices, window);
+                let (right_margin, corners) =
+                    right_aligned_placement(pos.right_distance, content_width);
+                let options = crate::build_bluetooth_window_options(
+                    &this.config,
                     cx,
-                    bluetooth_service,
-                    bt_enabled,
-                    powered,
-                    devices,
-                    flush_right,
-                )
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(handle) = open_task.await {
-                let _ = this.update(cx, |this, _| {
-                    this.bt_window = Some(handle);
-                });
+                    Some(right_margin),
+                    corners,
+                    devices.len(),
+                    content_width,
+                );
+                let bluetooth_service = bluetooth_service.clone();
+                Some(cx.open_window(options, move |window, cx| {
+                    cx.new(move |cx| {
+                        BluetoothWidget::new(
+                            window,
+                            cx,
+                            bluetooth_service,
+                            bt_enabled,
+                            powered,
+                            devices,
+                            corners,
+                        )
+                    })
+                }))
+            });
+
+            if let Ok(Some(open_task)) = open_task {
+                if let Ok(handle) = open_task.await {
+                    let _ = this.update(cx, |this, _| {
+                        this.bt_window = Some(handle);
+                    });
+                }
             }
         })
         .detach();
@@ -806,9 +1117,12 @@ impl TopBar {
         })
         .detach();
 
-        let refresh_task = cx
-            .background_executor()
-            .spawn(async move { crate::launcher::load_applications() });
+        let refresh_task = cx.background_executor().spawn(async move {
+            crate::launcher::load_applications()
+                .into_iter()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
+        });
         cx.spawn(async move |this, cx| {
             let apps = refresh_task.await;
             let _ = this.update(cx, |this, cx| {
@@ -835,18 +1149,20 @@ impl TopBar {
             }
         }
 
-        let state = crate::language::read_keyboard_layouts();
-        let (layouts, current_idx) = match state {
-            Some(s) => (s.names, s.current_idx),
-            None => (Vec::new(), 0),
+        let (layouts, current_idx) = if !self.keyboard_layouts.is_empty() {
+            (self.keyboard_layouts.clone(), self.keyboard_layout_idx)
+        } else {
+            match crate::language::read_keyboard_layouts() {
+                Some(s) => (s.names, s.current_idx),
+                None => (Vec::new(), 0),
+            }
         };
-        let pos = self.record_position("language", event);
-        let raw_left_margin = pos.click_x - (language_widget_width(layouts.len()) + 72.0) / 2.0;
-        let flush_left = raw_left_margin <= 0.0;
-        let left_margin = raw_left_margin.max(0.0).round();
+        let pos = self.record_position("language", event, cx);
+        let (left_margin, corners) =
+            left_aligned_placement(pos.click_x, language_widget_width(layouts.len()));
         let blocked = crate::language::load_blocked_languages();
         let (options, widget_height) =
-            crate::build_language_window_options(cx, left_margin, flush_left, layouts.len());
+            crate::build_language_window_options(cx, left_margin, corners, layouts.len());
 
         let open_task = cx.open_window(options, move |window, cx| {
             cx.new(move |cx| {
@@ -857,7 +1173,7 @@ impl TopBar {
                     current_idx,
                     blocked,
                     widget_height,
-                    flush_left,
+                    corners,
                 )
             })
         });
@@ -871,7 +1187,12 @@ impl TopBar {
         .detach();
     }
 
-    fn toggle_battery_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn toggle_battery_widget(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(handle) = self.battery_window.take() {
             if handle
                 .update(cx, |widget, window, cx| {
@@ -883,26 +1204,37 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("battery", event);
-        let raw_right_margin = pos.right_distance - (BATTERY_WIDGET_WIDTH + 72.0) / 2.0;
-        let flush_right = raw_right_margin <= 0.0;
-        let right_margin = raw_right_margin.max(0.0).round();
-        let options = crate::build_battery_window_options(cx, Some(right_margin), flush_right);
-        let samples = crate::battery::load_last_24h();
+        let pos = self.record_position("battery", event, cx);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, BATTERY_WIDGET_WIDTH);
         let pct = self.state.battery_pct;
         let charging = self.state.battery_charging;
         let plugged = self.state.battery_plugged;
 
-        let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| {
-                BatteryWidget::new(window, cx, samples, pct, charging, plugged, flush_right)
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(handle) = open_task.await {
-                let _ = this.update(cx, |this, _| {
-                    this.battery_window = Some(handle);
-                });
+        cx.spawn_in(window, async move |this, cx| {
+            let samples = cx
+                .background_executor()
+                .spawn(async move { Arc::new(crate::battery::load_last_24h()) })
+                .await;
+
+            let open_task = this.update_in(cx, |this, _window, cx| {
+                if this.battery_window.is_some() {
+                    return None;
+                }
+                let options = crate::build_battery_window_options(cx, Some(right_margin), corners);
+                Some(cx.open_window(options, move |window, cx| {
+                    cx.new(move |cx| {
+                        BatteryWidget::new(window, cx, samples, pct, charging, plugged, corners)
+                    })
+                }))
+            });
+
+            if let Ok(Some(open_task)) = open_task {
+                if let Ok(handle) = open_task.await {
+                    let _ = this.update(cx, |this, _| {
+                        this.battery_window = Some(handle);
+                    });
+                }
             }
         })
         .detach();
@@ -920,16 +1252,15 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("hardware", event);
-        let raw_right_margin = pos.right_distance - (HARDWARE_WIDGET_WIDTH + 72.0) / 2.0;
-        let flush_right = raw_right_margin <= 0.0;
-        let right_margin = raw_right_margin.max(0.0).round();
-        let options = crate::build_hardware_window_options(cx, Some(right_margin), flush_right);
+        let pos = self.record_position("hardware", event, cx);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, HARDWARE_WIDGET_WIDTH);
+        let options = crate::build_hardware_window_options(cx, Some(right_margin), corners);
         let snapshot = self.hardware_snapshot();
         let history = self.hardware_history.clone();
 
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| HardwareWidget::new(window, cx, snapshot, history, flush_right))
+            cx.new(move |cx| HardwareWidget::new(window, cx, snapshot, history, corners))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
@@ -958,7 +1289,7 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("network", event);
+        let pos = self.record_position("network", event, cx);
         let wifi_service = self.wifi_service.clone();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -975,18 +1306,20 @@ impl TopBar {
                     return None;
                 }
                 let content_width = crate::wifi_widget_width(&networks, window);
-                let width = content_width + 72.0;
-                let left_margin = (pos.click_x - width / 2.0).max(0.0).round();
+                let (left_margin, corners) = left_aligned_placement(pos.click_x, content_width);
                 let options = crate::build_wifi_window_options(
                     &this.config,
                     cx,
                     left_margin,
+                    corners,
                     networks.len(),
                     content_width,
                 );
                 let wifi_service = wifi_service.clone();
                 Some(cx.open_window(options, move |window, cx| {
-                    cx.new(move |cx| WifiWidget::new(window, cx, wifi_service, enabled, networks))
+                    cx.new(move |cx| {
+                        WifiWidget::new(window, cx, wifi_service, enabled, networks, corners)
+                    })
                 }))
             });
 
@@ -1015,18 +1348,17 @@ impl TopBar {
             self.time_window = None;
         }
 
-        let (right_margin, flush_right) = if let Some(pos) = self.positions.get("clock") {
-            let raw = pos.right_distance - (TIME_WIDGET_WIDTH + 72.0) / 2.0;
-            (raw.max(0.0).round(), raw <= 0.0)
+        let (right_margin, corners) = if let Some(pos) = self.positions.get("clock") {
+            right_aligned_placement(pos.right_distance, TIME_WIDGET_WIDTH)
         } else {
-            (24.0, false)
+            (24.0, PopupCorners::Both)
         };
-        let options = crate::build_time_window_options(cx, Some(right_margin), flush_right);
+        let options = crate::build_time_window_options(cx, Some(right_margin), corners);
         let timer = self.timer_state.clone();
         let world_tz = self.world_clock_tz.clone();
 
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| TimeWidget::new(window, cx, timer, world_tz, flush_right, false))
+            cx.new(move |cx| TimeWidget::new(window, cx, timer, world_tz, corners, false))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
@@ -1050,16 +1382,15 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("clock", event);
-        let raw_right_margin = pos.right_distance - (TIME_WIDGET_WIDTH + 72.0) / 2.0;
-        let flush_right = raw_right_margin <= 0.0;
-        let right_margin = raw_right_margin.max(0.0).round();
-        let options = crate::build_time_window_options(cx, Some(right_margin), flush_right);
+        let pos = self.record_position("clock", event, cx);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, TIME_WIDGET_WIDTH);
+        let options = crate::build_time_window_options(cx, Some(right_margin), corners);
         let timer = self.timer_state.clone();
         let world_tz = self.world_clock_tz.clone();
 
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| TimeWidget::new(window, cx, timer, world_tz, flush_right, true))
+            cx.new(move |cx| TimeWidget::new(window, cx, timer, world_tz, corners, true))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
@@ -1083,10 +1414,9 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("updates", event);
-        let raw_right_margin = pos.right_distance - (UPDATES_WIDGET_WIDTH + 72.0) / 2.0;
-        let flush_right = raw_right_margin <= 0.0;
-        let right_margin = raw_right_margin.max(0.0).round();
+        let pos = self.record_position("updates", event, cx);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, UPDATES_WIDGET_WIDTH);
         let initial_count = {
             let guard = self.updates_state.lock().unwrap();
             if guard.fetched {
@@ -1095,16 +1425,12 @@ impl TopBar {
                 self.state.updates as usize
             }
         };
-        let options = crate::build_updates_window_options(
-            cx,
-            initial_count,
-            Some(right_margin),
-            flush_right,
-        );
+        let options =
+            crate::build_updates_window_options(cx, initial_count, Some(right_margin), corners);
         let shared_state = self.updates_state.clone();
 
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| UpdatesWidget::new(window, cx, shared_state, flush_right))
+            cx.new(move |cx| UpdatesWidget::new(window, cx, shared_state, corners))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
@@ -1128,14 +1454,15 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("exit", event);
-        let raw_right_margin = pos.right_distance - (POWER_WIDGET_WIDTH + 72.0) / 2.0;
-        let flush_right = raw_right_margin <= 0.0;
-        let right_margin = raw_right_margin.max(0.0).round();
-        let options = crate::build_power_window_options(cx, Some(right_margin), flush_right);
+        let pos = self.record_position("exit", event, cx);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, POWER_WIDGET_WIDTH);
+        let has_kbd = crate::brightness::BrightnessService::has_kbd_brightness();
+        let options =
+            crate::build_power_window_options(cx, Some(right_margin), corners, has_kbd);
 
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| PowerWidget::new(window, cx, flush_right))
+            cx.new(move |cx| PowerWidget::new(window, cx, corners, has_kbd))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = open_task.await {
@@ -1147,7 +1474,12 @@ impl TopBar {
         .detach();
     }
 
-    fn toggle_sound_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn toggle_sound_widget(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(handle) = self.sound_window.take() {
             if handle
                 .update(cx, |widget, window, cx| {
@@ -1159,28 +1491,54 @@ impl TopBar {
             }
         }
 
-        let pos = self.record_position("audio", event);
-        let raw_right_margin = pos.right_distance - (SOUND_WIDGET_WIDTH + 72.0) / 2.0;
-        let flush_right = raw_right_margin <= 0.0;
-        let right_margin = raw_right_margin.max(0.0).round();
-        let sinks = crate::audio::AudioService::list_sinks().unwrap_or_default();
-        let sources = crate::audio::AudioService::list_sources().unwrap_or_default();
-        let options = crate::build_sound_window_options(
-            cx,
-            Some(right_margin),
-            flush_right,
-            sinks.len(),
-            sources.len(),
-        );
+        let pos = self.record_position("audio", event, cx);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, SOUND_WIDGET_WIDTH);
+        let initial_vol = self.state.volume_pct as f64;
+        let initial_muted = self.state.volume_muted;
 
-        let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(move |cx| SoundWidget::new(window, cx, sinks, sources, flush_right))
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(handle) = open_task.await {
-                let _ = this.update(cx, |this, _| {
-                    this.sound_window = Some(handle);
-                });
+        cx.spawn_in(window, async move |this, cx| {
+            let (sinks, sources) = cx
+                .background_executor()
+                .spawn(async move {
+                    let sinks = crate::audio::AudioService::list_sinks().unwrap_or_default();
+                    let sources = crate::audio::AudioService::list_sources().unwrap_or_default();
+                    (sinks, sources)
+                })
+                .await;
+
+            let open_task = this.update_in(cx, |this, _window, cx| {
+                if this.sound_window.is_some() {
+                    return None;
+                }
+                let options = crate::build_sound_window_options(
+                    cx,
+                    Some(right_margin),
+                    corners,
+                    sinks.len(),
+                    sources.len(),
+                );
+                Some(cx.open_window(options, move |window, cx| {
+                    cx.new(move |cx| {
+                        SoundWidget::new(
+                            window,
+                            cx,
+                            sinks,
+                            sources,
+                            initial_vol,
+                            initial_muted,
+                            corners,
+                        )
+                    })
+                }))
+            });
+
+            if let Ok(Some(open_task)) = open_task {
+                if let Ok(handle) = open_task.await {
+                    let _ = this.update(cx, |this, _| {
+                        this.sound_window = Some(handle);
+                    });
+                }
             }
         })
         .detach();
@@ -1202,9 +1560,7 @@ impl TopBar {
             return;
         };
 
-        let fillet_size = 36.0_f32;
         let menu_width = 220.0_f32;
-        let window_width = menu_width + fillet_size * 2.0;
         let row_height = 36.0_f32;
         let sep_height = 11.0_f32;
         let gap_height = if menu.items.len() > 1 {
@@ -1218,63 +1574,32 @@ impl TopBar {
             .map(|item| if item.is_separator { sep_height } else { row_height })
             .sum();
         let menu_height = (content_height + gap_height + 24.0).clamp(48.0, 480.0);
-        let right_margin = (bar_width - menu.x - window_width / 2.0)
-            .max(0.0)
-            .round();
+        let (right_margin, corners) =
+            right_aligned_placement((bar_width - menu.x).max(0.0), menu_width);
 
-        let window_size = Size {
-            width: px(window_width),
-            height: px(menu_height),
-        };
-        let options = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            WindowOptions {
-                titlebar: None,
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(0.), px(0.)),
-                    size: window_size,
-                })),
-                app_id: Some("tybar-tray-menu".to_string()),
-                window_background: WindowBackgroundAppearance::Transparent,
-                kind: WindowKind::LayerShell(LayerShellOptions {
-                    namespace: "tybar-tray-menu".to_string(),
-                    layer: Layer::Overlay,
-                    anchor: Anchor::TOP | Anchor::RIGHT,
-                    exclusive_zone: Some(px(0.)),
-                    margin: Some((px(0.), px(right_margin), px(0.), px(0.))),
-                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                    ..Default::default()
-                }),
-                focus: true,
-                show: true,
+        let options = build_popup_window_options(
+            cx,
+            PopupWindowSpec {
+                namespace: "tybar-tray-menu",
+                app_id: "tybar-tray-menu",
+                content_width: menu_width,
+                height: menu_height,
+                corners,
+                horizontal: PopupHorizontal::Right {
+                    margin: right_margin,
+                },
+                layer: Layer::Overlay,
                 is_resizable: false,
-                is_movable: false,
-                inactive_frame_interval: None,
-                ..Default::default()
-            }
-        } else {
-            WindowOptions {
-                titlebar: None,
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(menu.x), px(BAR_HEIGHT + 2.0)),
-                    size: window_size,
-                })),
-                app_id: Some("tybar-tray-menu".to_string()),
-                window_background: WindowBackgroundAppearance::Transparent,
-                focus: true,
-                show: true,
-                is_resizable: false,
-                inactive_frame_interval: None,
-                ..Default::default()
-            }
-        };
+            },
+        );
 
-        let open_task = cx.open_window(options, move |_window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             cx.new(|_| TrayMenuPopup {
                 menu,
                 tray_service,
                 hovered_id: None,
                 was_hovered: false,
-                close_started: None,
+                popup: PopupLifecycle::new(window, corners),
                 menu_height,
             })
         });
@@ -1319,12 +1644,22 @@ impl TopBar {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(fg)
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.hovered = Some(id.to_string());
+                let changed = if *hovered {
+                    if this.hovered.as_deref() != Some(id) {
+                        this.hovered = Some(id.to_string());
+                        true
+                    } else {
+                        false
+                    }
                 } else if this.hovered.as_deref() == Some(id) {
                     this.hovered = None;
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    cx.notify();
                 }
-                cx.notify();
             }));
 
         if let Some((icon_path, icon_color)) = icon {
@@ -1342,21 +1677,10 @@ impl TopBar {
             el = el.child(label_str);
         }
 
-        if SWIPEABLE_WIDGETS.contains(&id) {
-            let pill_bounds = self.pill_bounds.clone();
-            el = el.relative().child(
-                div().absolute().inset_0().child(
-                    gpui::canvas(
-                        move |bounds, _, _| {
-                            if let Ok(mut map) = pill_bounds.lock() {
-                                map.insert(id, bounds);
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .size_full(),
-                ),
-            );
+        if let Some(kind) = PopupKind::from_id(id) {
+            el = el
+                .relative()
+                .child(track_pill_bounds(kind, self.pill_bounds.clone()));
         }
 
         el
@@ -1378,14 +1702,14 @@ impl Render for TopBar {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, cx| {
-                    this.record_position("arch", event);
+                    this.record_position("arch", event, cx);
                     this.toggle_launcher_widget(cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("arch", event);
+                cx.listener(|this, event, _, cx| {
+                    this.record_position("arch", event, cx);
                     spawn_detached("niri", &["msg", "action", "show-hotkey-overlay"]);
                 }),
             );
@@ -1406,8 +1730,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("appmenu", event);
+                cx.listener(|this, event, _, cx| {
+                    this.record_position("appmenu", event, cx);
                     spawn_detached("niri", &["msg", "action", "show-hotkey-overlay"]);
                 }),
             );
@@ -1420,12 +1744,24 @@ impl Render for TopBar {
             .items_center()
             .gap(px(2.))
             .px(px(4.))
-            .on_scroll(cx.listener(|_, event: &ScrollEvent, _, _| {
+            .on_scroll(cx.listener(|_, event: &ScrollEvent, _, cx| {
                 let delta_y = event.delta.pixel_delta(px(16.)).y.as_f32();
                 if delta_y > 0.0 {
-                    spawn_detached("niri", &["msg", "action", "focus-workspace-up"]);
+                    cx.background_executor()
+                        .spawn(async move {
+                            if !crate::language::niri_send_action("{\"FocusWorkspaceUp\":{}}") {
+                                spawn_detached("niri", &["msg", "action", "focus-workspace-up"]);
+                            }
+                        })
+                        .detach();
                 } else if delta_y < 0.0 {
-                    spawn_detached("niri", &["msg", "action", "focus-workspace-down"]);
+                    cx.background_executor()
+                        .spawn(async move {
+                            if !crate::language::niri_send_action("{\"FocusWorkspaceDown\":{}}") {
+                                spawn_detached("niri", &["msg", "action", "focus-workspace-down"]);
+                            }
+                        })
+                        .detach();
                 }
             }));
 
@@ -1458,23 +1794,47 @@ impl Render for TopBar {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg_color)
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.hovered = Some(ws_key_hover.clone());
+                        let changed = if *hovered {
+                            if this.hovered.as_deref() != Some(ws_key_hover.as_str()) {
+                                this.hovered = Some(ws_key_hover.clone());
+                                true
+                            } else {
+                                false
+                            }
                         } else if this.hovered.as_deref() == Some(ws_key_hover.as_str()) {
                             this.hovered = None;
+                            true
+                        } else {
+                            false
+                        };
+                        if changed {
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |_, _, _, _| {
-                            let mut cmd = niri_cmd();
-                            let _ = cmd
-                                .args(["msg", "action", "focus-workspace", &idx.to_string()])
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
+                        cx.listener(move |_, _, _, cx| {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let action = format!(
+                                        "{{\"FocusWorkspace\":{{\"reference\":{{\"Index\":{idx}}}}}}}"
+                                    );
+                                    if !crate::language::niri_send_action(&action) {
+                                        let mut cmd = niri_cmd();
+                                        let _ = cmd
+                                            .args([
+                                                "msg",
+                                                "action",
+                                                "focus-workspace",
+                                                &idx.to_string(),
+                                            ])
+                                            .stdin(Stdio::null())
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .spawn();
+                                    }
+                                })
+                                .detach();
                         }),
                     )
                     .child(idx.to_string()),
@@ -1551,8 +1911,8 @@ impl Render for TopBar {
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(|this, event, _, _| {
-                this.record_position("network", event);
+            cx.listener(|this, event, _, cx| {
+                this.record_position("network", event, cx);
                 spawn_detached("nm-applet", &[]);
             }),
         );
@@ -1656,20 +2016,13 @@ impl Render for TopBar {
                             if let Some(tray) = &this.tray_service {
                                 let x = event.position.x.as_f32() as i32;
                                 let y = event.position.y.as_f32() as i32;
-                                tray.context_menu(&key_right, x, y);
-                                let tray_clone = tray.clone();
+                                let menu_rx = tray.context_menu(&key_right, x, y);
                                 let bar_width = this.bar_width;
                                 cx.spawn(async move |this, cx| {
-                                    for _ in 0..40 {
-                                        cx.background_executor()
-                                            .timer(Duration::from_millis(25))
-                                            .await;
-                                        if let Some(menu) = tray_clone.take_pending_menu() {
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.open_tray_menu(menu, bar_width, cx);
-                                            });
-                                            break;
-                                        }
+                                    if let Ok(menu) = menu_rx.await {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.open_tray_menu(menu, bar_width, cx);
+                                        });
                                     }
                                 })
                                 .detach();
@@ -1699,8 +2052,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("updates", event);
+                cx.listener(|this, event, _, cx| {
+                    this.record_position("updates", event, cx);
                     spawn_detached("pamac-manager", &[]);
                 }),
             );
@@ -1743,8 +2096,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, cx| {
-                    this.toggle_sound_widget(event, cx);
+                cx.listener(|this, event, window, cx| {
+                    this.toggle_sound_widget(event, window, cx);
                 }),
             );
 
@@ -1787,8 +2140,8 @@ impl Render for TopBar {
             .gap(px(10.))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _window, cx| {
-                    this.toggle_battery_widget(event, cx);
+                cx.listener(|this, event, window, cx| {
+                    this.toggle_battery_widget(event, window, cx);
                 }),
             );
 
@@ -1894,7 +2247,7 @@ impl Render for TopBar {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event, _, cx| {
-                        this.record_position("hardware", event);
+                        this.record_position("hardware", event, cx);
                         this.hardware_anim_gen = this.hardware_anim_gen.wrapping_add(1);
                         let gen = this.hardware_anim_gen;
                         if this.hardware_expanded && !this.hardware_closing {
@@ -1927,20 +2280,7 @@ impl Render for TopBar {
                         .flex_none()
                         .text_color(rgb(0xcba6f7)),
                 )
-                .child({
-                    let pill_bounds = self.pill_bounds.clone();
-                    div().absolute().inset_0().child(
-                        gpui::canvas(
-                            move |bounds, _, _| {
-                                if let Ok(mut map) = pill_bounds.lock() {
-                                    map.insert("hardware", bounds);
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .size_full(),
-                    )
-                }),
+                .child(track_pill_bounds(PopupKind::Hardware, self.pill_bounds.clone())),
         );
 
         // Right: clock
@@ -1957,10 +2297,10 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event, _, _| {
+                cx.listener(|this, event, _, cx| {
                     this.timer_alerting = false;
                     stop_timer_sound(&this.timer_sound_child);
-                    this.record_position("clock", event);
+                    this.record_position("clock", event, cx);
                     spawn_detached("tytimers", &[]);
                 }),
             );
@@ -2009,8 +2349,8 @@ impl Render for TopBar {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event, _, _| {
-                    this.record_position("exit", event);
+                cx.listener(|this, event, _, cx| {
+                    this.record_position("exit", event, cx);
                     spawn_shell("wlogout -l ~/.config/niri/wlogout-layout");
                 }),
             );
@@ -2053,20 +2393,24 @@ impl Render for TopBar {
         }
 
         let entity = cx.entity().clone();
-        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
-            if event.button == MouseButton::Left {
-                let _ = entity.update(cx, |this, _| {
-                    let x = event.position.x.as_f32();
-                    let y = event.position.y.as_f32();
-                    this.swipe_start = Some((x, y, Instant::now()));
-                    this.swipe_target = None;
-                    this.swipe_suppressed_click = false;
-                });
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+            if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left {
+                return;
             }
+            let _ = entity.update(cx, |this, _| {
+                let x = event.position.x.as_f32();
+                let y = event.position.y.as_f32();
+                this.swipe_start = Some((x, y, Instant::now()));
+                this.swipe_target = None;
+                this.swipe_suppressed_click = false;
+            });
         });
 
         let entity = cx.entity().clone();
-        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _, event_window, cx| {
+        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, event_window, cx| {
+            if phase != gpui::DispatchPhase::Bubble {
+                return;
+            }
             const SWIPE_THRESHOLD_PX: f32 = 10.0;
             let _ = entity.update(cx, |this, cx| {
                 let y = event.position.y.as_f32();
@@ -2093,15 +2437,15 @@ impl Render for TopBar {
 
                 let closest = {
                     let bounds_map = this.pill_bounds.lock().ok();
-                    SWIPEABLE_WIDGETS
-                        .iter()
-                        .filter_map(|name| {
+                    PopupKind::ALL
+                        .into_iter()
+                        .filter_map(|kind| {
                             let center_x = bounds_map
                                 .as_ref()
-                                .and_then(|m| m.get(name))
+                                .and_then(|m| m.get(&kind))
                                 .map(|b| b.origin.x.as_f32() + b.size.width.as_f32() / 2.0)
-                                .or_else(|| this.positions.get(*name).map(|p| p.click_x))?;
-                            Some((*name, center_x, (center_x - start_x).abs()))
+                                .or_else(|| this.positions.get(kind.id()).map(|p| p.click_x))?;
+                            Some((kind, center_x, (center_x - start_x).abs()))
                         })
                         .min_by(|a, b| a.2.total_cmp(&b.2))
                 };
@@ -2120,79 +2464,28 @@ impl Render for TopBar {
                     click_count: 1,
                     first_mouse: false,
                 };
-                match target {
-                    "appmenu" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_launcher_widget(cx);
-                        }
-                    }
-                    "language" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_language_widget(&synth_event, cx);
-                        }
-                    }
-                    "network" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_wifi_widget(&synth_event, event_window, cx);
-                        }
-                    }
-                    "bluetooth" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_bluetooth_widget(&synth_event, event_window, cx);
-                        }
-                    }
-                    "hardware" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_hardware_widget(&synth_event, cx);
-                        }
-                    }
-                    "clock" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_time_widget(&synth_event, cx);
-                        }
-                    }
-                    "updates" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_updates_widget(&synth_event, cx);
-                        }
-                    }
-                    "battery" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_battery_widget(&synth_event, cx);
-                        }
-                    }
-                    "exit" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_power_widget(&synth_event, cx);
-                        }
-                    }
-                    "audio" => {
-                        if !this.notify_swipe_widget(target, cx) {
-                            this.toggle_sound_widget(&synth_event, cx);
-                        }
-                    }
-                    _ => {}
-                }
+                this.open_swipe_widget(target, &synth_event, event_window, cx);
             });
         });
 
         let entity = cx.entity().clone();
-        window.on_mouse_event(move |event: &gpui::MouseUpEvent, _, _, cx| {
-            if event.button == MouseButton::Left {
-                let _ = entity.update(cx, |this, cx| {
-                    this.swipe_start = None;
-                    if let Some(target) = this.swipe_target.take() {
-                        this.swipe_suppressed_click = true;
-                        let last_y = crate::ui::get_swipe_drag_y().unwrap_or(0.0);
-                        if last_y < 100.0 {
-                            this.close_swipe_widget(target, cx);
-                        } else {
-                            crate::ui::set_swipe_drag_y(None);
-                            this.notify_swipe_widget(target, cx);
-                        }
-                    }
-                });
+        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+            if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left {
+                return;
             }
+            let _ = entity.update(cx, |this, cx| {
+                this.swipe_start = None;
+                if let Some(target) = this.swipe_target.take() {
+                    this.swipe_suppressed_click = true;
+                    let last_y = crate::ui::get_swipe_drag_y().unwrap_or(0.0);
+                    if last_y < 100.0 {
+                        this.close_swipe_widget(target, cx);
+                    } else {
+                        crate::ui::set_swipe_drag_y(None);
+                        this.notify_swipe_widget(target, cx);
+                    }
+                }
+            });
         });
 
         div()
@@ -2229,27 +2522,13 @@ struct TrayMenuPopup {
     tray_service: Arc<TrayService>,
     hovered_id: Option<i32>,
     was_hovered: bool,
-    close_started: Option<Instant>,
+    popup: PopupLifecycle,
     menu_height: f32,
 }
 
 impl TrayMenuPopup {
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(WIDGET_CLOSE_DURATION)
-                .await;
-            let _ = this.update_in(cx, |_this, window, _cx| {
-                window.remove_window();
-            });
-        })
-        .detach();
+        self.popup.start_close(window, cx);
     }
 }
 
@@ -2335,13 +2614,7 @@ impl Render for TrayMenuPopup {
             body = body.child(row);
         }
 
-        let animated = wrap_widget_animation_with_corners(
-            "tray-menu",
-            self.close_started.is_some(),
-            self.menu_height,
-            false,
-            body,
-        );
+        let animated = self.popup.wrap_panel("tray-menu", self.menu_height, body);
 
         div()
             .id("tray-menu-popup")
@@ -2381,35 +2654,8 @@ fn spawn_shell(script: &str) {
     spawn_detached("sh", &["-c", script]);
 }
 
-fn read_clock() -> String {
-    Command::new("date")
-        .arg("+%H:%M %a %d")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "--:--".to_string())
-}
-
 fn niri_cmd() -> Command {
-    let mut cmd = Command::new("niri");
-    if std::env::var_os("NIRI_SOCKET").is_none() {
-        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
-        if let Ok(entries) = fs::read_dir(&runtime_dir) {
-            if let Some(sock) = entries
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("niri.") && n.ends_with(".sock"))
-                        .unwrap_or(false)
-                })
-            {
-                cmd.env("NIRI_SOCKET", sock);
-            }
-        }
-    }
-    cmd
+    crate::language::niri_cmd()
 }
 
 fn parse_niri_workspaces(arr: &[serde_json::Value]) -> Vec<WorkspaceInfo> {
@@ -2417,6 +2663,7 @@ fn parse_niri_workspaces(arr: &[serde_json::Value]) -> Vec<WorkspaceInfo> {
         .iter()
         .filter_map(|w| {
             Some(WorkspaceInfo {
+                id: w.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
                 idx: w.get("idx")?.as_u64()?,
                 is_focused: w.get("is_focused").and_then(|v| v.as_bool()).unwrap_or(false),
                 is_urgent: w.get("is_urgent").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -2428,87 +2675,8 @@ fn parse_niri_workspaces(arr: &[serde_json::Value]) -> Vec<WorkspaceInfo> {
     workspaces
 }
 
-fn read_niri_workspaces() -> Vec<WorkspaceInfo> {
-    let output = niri_cmd()
-        .args(["msg", "-j", "workspaces"])
-        .output()
-        .ok();
-    let Some(output) = output else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
-    };
-    parse_niri_workspaces(arr)
-}
-
 fn layout_name_to_flag(name: &str) -> String {
-    let lower = name.to_lowercase();
-    if lower.contains("ukrain") {
-        "🇺🇦".to_string()
-    } else if lower.contains("german") {
-        "🇩🇪".to_string()
-    } else if lower.contains("english") || lower.contains("us") || lower.contains("uk") {
-        "🇬🇧".to_string()
-    } else {
-        name.chars().take(2).collect::<String>().to_uppercase()
-    }
-}
-
-fn read_niri_language() -> String {
-    let output = niri_cmd()
-        .args(["msg", "-j", "keyboard-layouts"])
-        .output()
-        .ok();
-    let Some(output) = output else {
-        return "??".to_string();
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return "??".to_string();
-    };
-    let idx = val.get("current_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let name = val
-        .get("names")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.get(idx))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    layout_name_to_flag(name)
-}
-
-fn read_network() -> (String, bool, Option<u32>) {
-    let output = Command::new("nmcli")
-        .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev"])
-        .output()
-        .ok();
-    let Some(output) = output else {
-        return ("No nmcli".to_string(), false, None);
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 3 && parts[1] == "connected" {
-            if parts[0] == "wifi" {
-                let signal = Command::new("nmcli")
-                    .args(["-t", "-f", "IN-USE,SIGNAL", "dev", "wifi"])
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .find_map(|l| l.strip_prefix("*:"))
-                            .and_then(|s| s.trim().parse::<u32>().ok())
-                    });
-                return (parts[2].to_string(), true, signal);
-            } else if parts[0] == "ethernet" {
-                return (parts[2].to_string(), true, None);
-            }
-        }
-    }
-    ("Disconnected".to_string(), false, None)
+    crate::language::layout_name_to_flag(name)
 }
 
 fn read_volume() -> (u32, bool) {
@@ -2530,61 +2698,26 @@ fn read_volume() -> (u32, bool) {
     (pct, muted)
 }
 
-fn read_bluetooth_status() -> String {
-    let output = Command::new("bluetoothctl").arg("show").output().ok();
-    let Some(output) = output else {
-        return String::new();
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    if text.contains("Powered: yes") {
-        "on".to_string()
-    } else {
-        "off".to_string()
-    }
-}
-
-fn read_battery() -> (u32, bool, bool) {
-    for bat in ["BAT1", "BAT0"] {
-        let base = format!("/sys/class/power_supply/{bat}");
-        if let Ok(cap) = fs::read_to_string(format!("{base}/capacity")) {
-            let pct = cap.trim().parse::<u32>().unwrap_or(0);
-            let status = fs::read_to_string(format!("{base}/status"))
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase();
-            let charging = status == "charging";
-            let plugged = status == "full" || status == "not charging";
-            return (pct, charging, plugged);
-        }
-    }
-    (0, false, false)
-}
-
-fn read_power_watts() -> String {
-    for bat in ["BAT1", "BAT0"] {
-        let path = format!("/sys/class/power_supply/{bat}/power_now");
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(uw) = raw.trim().parse::<f64>() {
-                return format!("{:.1} W", uw / 1_000_000.0);
-            }
-        }
-    }
-    "N/A".to_string()
-}
-
 fn read_cpu_times() -> Option<(u64, u64)> {
-    let stat = fs::read_to_string("/proc/stat").ok()?;
-    let line = stat.lines().next()?;
-    let nums: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    if nums.len() < 4 {
+    use std::io::{BufRead, BufReader};
+    let file = fs::File::open("/proc/stat").ok()?;
+    let mut line = String::with_capacity(128);
+    BufReader::new(file).read_line(&mut line).ok()?;
+    let mut total = 0u64;
+    let mut idle = 0u64;
+    let mut count = 0usize;
+    for tok in line.split_whitespace().skip(1) {
+        if let Ok(n) = tok.parse::<u64>() {
+            if count == 3 {
+                idle = n;
+            }
+            total = total.saturating_add(n);
+            count += 1;
+        }
+    }
+    if count < 4 {
         return None;
     }
-    let idle = nums[3];
-    let total: u64 = nums.iter().sum();
     Some((idle, total))
 }
 
@@ -2608,16 +2741,35 @@ fn read_cpu_usage(prev: &mut Option<(u64, u64)>) -> u32 {
 }
 
 fn read_mem_usage() -> u32 {
-    let Ok(meminfo) = fs::read_to_string("/proc/meminfo") else {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = fs::File::open("/proc/meminfo") else {
         return 0;
     };
+    let mut reader = BufReader::new(file);
+    let mut line = String::with_capacity(64);
     let mut total = 0u64;
     let mut avail = 0u64;
-    for line in meminfo.lines() {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            total = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            avail = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+        if total > 0 && avail > 0 {
+            break;
         }
     }
     if total == 0 {
@@ -2625,29 +2777,6 @@ fn read_mem_usage() -> u32 {
     } else {
         (((total - avail) as f64 / total as f64) * 100.0).round() as u32
     }
-}
-
-fn read_disk_usage() -> u32 {
-    Command::new("df")
-        .args(["--output=pcent", "/"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .nth(1)
-                .and_then(|l| l.trim().trim_end_matches('%').parse::<u32>().ok())
-        })
-        .unwrap_or(0)
-}
-
-fn read_updates_count() -> u32 {
-    Command::new("sh")
-        .args(["-c", "checkupdates 2>/dev/null | wc -l"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
-        .unwrap_or(0)
 }
 
 pub fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
@@ -2685,6 +2814,8 @@ pub fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
             is_resizable: false,
             is_movable: false,
             inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
             ..Default::default()
         }
     } else {
@@ -2700,11 +2831,29 @@ pub fn build_bar_options(cx: &App) -> (WindowOptions, f32) {
             show: true,
             is_resizable: false,
             inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
             ..Default::default()
         }
     };
 
     (options, bar_width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PopupKind;
+    use std::collections::HashSet;
+
+    #[test]
+    fn popup_kind_ids_are_unique_and_round_trip() {
+        let mut seen = HashSet::new();
+        for kind in PopupKind::ALL {
+            assert!(seen.insert(kind.id()), "duplicate PopupKind id: {}", kind.id());
+            assert_eq!(PopupKind::from_id(kind.id()), Some(kind));
+        }
+        assert_eq!(PopupKind::from_id("nonexistent"), None);
+    }
 }
 
 

@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use directories::ProjectDirs;
 
@@ -11,30 +14,75 @@ pub struct KeyboardLayoutState {
     pub current_idx: usize,
 }
 
+fn discover_niri_socket() -> Option<PathBuf> {
+    if let Some(sock) = std::env::var_os("NIRI_SOCKET") {
+        let p = PathBuf::from(sock);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let entries = fs::read_dir(&runtime_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("niri.") && name.ends_with(".sock") {
+            let path = entry.path();
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, path));
+            }
+        }
+    }
+    best.map(|(_, sock)| sock)
+}
+
+pub fn connect_niri_socket() -> Option<UnixStream> {
+    static CACHED_SOCK: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let cache = CACHED_SOCK.get_or_init(|| Mutex::new(None));
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(path) = guard.as_ref() {
+            if let Ok(stream) = UnixStream::connect(path) {
+                return Some(stream);
+            }
+        }
+    }
+
+    let path = discover_niri_socket()?;
+    let stream = UnixStream::connect(&path).ok()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(path);
+    }
+    Some(stream)
+}
+
+pub fn niri_ipc_request(request_json: &str) -> Option<String> {
+    let mut stream = connect_niri_socket()?;
+    stream.write_all(request_json.as_bytes()).ok()?;
+    stream.write_all(b"\n").ok()?;
+    stream.flush().ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    Some(line)
+}
+
+pub fn niri_send_action(action_json: &str) -> bool {
+    let payload = format!("{{\"Action\":{action_json}}}");
+    niri_ipc_request(&payload)
+        .map(|resp| resp.contains("\"Ok\""))
+        .unwrap_or(false)
+}
+
 pub fn niri_cmd() -> Command {
     let mut cmd = Command::new("niri");
     if std::env::var_os("NIRI_SOCKET").is_none() {
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            if let Ok(entries) = fs::read_dir(&runtime_dir) {
-                let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if name.starts_with("niri.") && name.ends_with(".sock") {
-                        let path = entry.path();
-                        let mtime = entry
-                            .metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::UNIX_EPOCH);
-                        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                            best = Some((mtime, path));
-                        }
-                    }
-                }
-                if let Some((_, sock)) = best {
-                    cmd.env("NIRI_SOCKET", sock);
-                }
-            }
+        if let Some(sock) = discover_niri_socket() {
+            cmd.env("NIRI_SOCKET", sock);
         }
     }
     cmd
@@ -91,14 +139,24 @@ pub fn layout_name_to_flag(name: &str) -> String {
 }
 
 pub fn read_keyboard_layouts() -> Option<KeyboardLayoutState> {
-    let output = niri_cmd()
-        .args(["msg", "-j", "keyboard-layouts"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    let val = if let Some(resp) = niri_ipc_request("\"KeyboardLayouts\"") {
+        serde_json::from_str::<serde_json::Value>(&resp)
+            .ok()
+            .and_then(|v| v.get("Ok")?.get("KeyboardLayouts").cloned())
+    } else {
+        None
     }
-    let val = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+    .or_else(|| {
+        let output = niri_cmd()
+            .args(["msg", "-j", "keyboard-layouts"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()
+    })?;
+
     let current_idx = val.get("current_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let names = val
         .get("names")
@@ -120,12 +178,15 @@ pub fn read_keyboard_layouts() -> Option<KeyboardLayoutState> {
 }
 
 pub fn switch_to_layout_index(idx: usize) {
-    let _ = niri_cmd()
-        .args(["msg", "action", "switch-layout", &idx.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let action = format!("{{\"SwitchLayout\":{{\"layout\":{{\"Index\":{idx}}}}}}}");
+    if !niri_send_action(&action) {
+        let _ = niri_cmd()
+            .args(["msg", "action", "switch-layout", &idx.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 pub fn find_next_unblocked(
@@ -162,6 +223,10 @@ pub fn switch_layout_skipping_blocked(forward: bool) -> bool {
     };
     if target == state.current_idx {
         return false;
+    }
+    let action = format!("{{\"SwitchLayout\":{{\"layout\":{{\"Index\":{target}}}}}}}");
+    if niri_send_action(&action) {
+        return true;
     }
     let status = niri_cmd()
         .args(["msg", "action", "switch-layout", &target.to_string()])

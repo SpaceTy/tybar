@@ -98,7 +98,7 @@ pub fn load_applications() -> Vec<AppEntry> {
 pub fn launch_application(app: &AppEntry, query: &str) {
     let sanitized = query.replace(';', " ");
     let arg = format!(
-        "{};{};{};{}",
+        "{};{};{};{};",
         app.provider, app.identifier, app.action, sanitized
     );
     let _ = Command::new("elephant")

@@ -1,9 +1,10 @@
 pub mod battery_window;
-pub mod power_window;
 pub mod device_row;
 pub mod hardware_window;
 pub mod language_window;
 pub mod launcher_window;
+pub mod popup;
+pub mod power_window;
 pub mod sound_window;
 pub mod time_window;
 pub mod updates_window;
@@ -165,17 +166,22 @@ pub fn close_ease(t: f32) -> f32 {
 /// Wraps a widget body and optional concave corner fillets so the corners move
 /// with the leading edge of the widget for the first 36px, then pin flush to
 /// the bar while the widget body continues moving independently.
-pub fn wrap_widget_animation_with_corners(
+///
+/// Takes an explicit [`popup::PopupCorners`] so left-anchored and right-anchored
+/// widgets hide the exact right edge fillet.
+pub fn wrap_widget_animation_with_popup_corners(
     base_id: &'static str,
     closing: bool,
     height: f32,
-    flush_right: bool,
+    corners: popup::PopupCorners,
     body: impl IntoElement,
 ) -> impl IntoElement {
     use gpui::{prelude::*, px, rgba, svg};
 
-    const CORNER_SIZE: f32 = 36.0;
+    const CORNER_SIZE: f32 = popup::CORNER_FILLET_SIZE;
     let h = height.max(CORNER_SIZE);
+    let show_left = corners.show_left();
+    let show_right = corners.show_right();
 
     // While actively dragging down from the topbar, lock the widget and its concave
     // corner fillets directly to the finger's vertical position (1:1 tracking).
@@ -204,7 +210,7 @@ pub fn wrap_widget_animation_with_corners(
             SwipeState::Dragging(drag_y) => {
                 let travel_ratio = (drag_y / h).clamp(0.0, 1.0);
                 let corner_y = -(1.0 - travel_ratio) * CORNER_SIZE;
-                let make_static_corner = |_id: &'static str, path: &'static str| {
+                let make_static_corner = |path: &'static str| {
                     div().relative().top(px(corner_y)).child(
                         svg()
                             .path(path)
@@ -225,10 +231,12 @@ pub fn wrap_widget_animation_with_corners(
                     .flex()
                     .flex_row()
                     .items_start()
-                    .child(make_static_corner("corner-left", "icons/corner-left.svg"))
+                    .when(show_left, |el| {
+                        el.child(make_static_corner("icons/corner-left.svg"))
+                    })
                     .child(static_body)
-                    .when(!flush_right, |el| {
-                        el.child(make_static_corner("corner-right", "icons/corner-right.svg"))
+                    .when(show_right, |el| {
+                        el.child(make_static_corner("icons/corner-right.svg"))
                     })
                     .into_any_element();
             }
@@ -246,16 +254,19 @@ pub fn wrap_widget_animation_with_corners(
                                 .text_color(rgba(0x000000ff)),
                         )
                     };
-                    let static_body = div().flex_1().h_full().relative().top(relative(0.0)).child(body);
+                    let static_body =
+                        div().flex_1().h_full().relative().top(relative(0.0)).child(body);
                     return div()
                         .size_full()
                         .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_start()
-                        .child(make_static_corner("icons/corner-left.svg"))
+                        .when(show_left, |el| {
+                            el.child(make_static_corner("icons/corner-left.svg"))
+                        })
                         .child(static_body)
-                        .when(!flush_right, |el| {
+                        .when(show_right, |el| {
                             el.child(make_static_corner("icons/corner-right.svg"))
                         })
                         .into_any_element();
@@ -271,16 +282,19 @@ pub fn wrap_widget_animation_with_corners(
                             .text_color(rgba(0x000000ff)),
                     )
                 };
-                let static_body = div().flex_1().h_full().relative().top(relative(0.0)).child(body);
+                let static_body =
+                    div().flex_1().h_full().relative().top(relative(0.0)).child(body);
                 return div()
                     .size_full()
                     .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_start()
-                    .child(make_static_corner("icons/corner-left.svg"))
+                    .when(show_left, |el| {
+                        el.child(make_static_corner("icons/corner-left.svg"))
+                    })
                     .child(static_body)
-                    .when(!flush_right, |el| {
+                    .when(show_right, |el| {
                         el.child(make_static_corner("icons/corner-right.svg"))
                     })
                     .into_any_element();
@@ -293,45 +307,39 @@ pub fn wrap_widget_animation_with_corners(
     }
 
     let start_ratio = settle_start_ratio.unwrap_or(0.0);
-    let (anim_suffix, animation) = if closing {
+    let animation = if closing {
         let close_secs = (WIDGET_CLOSE_DURATION.as_secs_f32() * close_start_ratio).max(0.06);
-        (
-            "close",
-            Animation::new(Duration::from_secs_f32(close_secs)).with_easing(close_ease),
-        )
+        Animation::new(Duration::from_secs_f32(close_secs)).with_easing(close_ease)
     } else if start_ratio > 0.0 {
         let remaining_ms = (WIDGET_OPEN_DURATION.as_secs_f32() * (1.0 - start_ratio)).max(0.08);
-        (
-            "open",
-            Animation::new(Duration::from_secs_f32(remaining_ms)).with_easing(macos_swipe_ease),
-        )
+        Animation::new(Duration::from_secs_f32(remaining_ms)).with_easing(macos_swipe_ease)
     } else {
-        (
-            "open",
-            Animation::new(take_next_open_duration()).with_easing(macos_swipe_ease),
-        )
+        Animation::new(take_next_open_duration()).with_easing(macos_swipe_ease)
     };
 
     let make_corner = |id: &'static str, path: &'static str| {
         let anim = animation.clone();
-        div().relative().with_animation(
-            (id, if closing { 1usize } else { 0usize }),
-            anim,
-            move |el, delta| {
-                let travel_ratio = if closing {
-                    close_start_ratio * (1.0 - delta)
-                } else {
-                    start_ratio + (1.0 - start_ratio) * delta
-                };
-                let corner_y = -(1.0 - travel_ratio) * CORNER_SIZE;
-                el.top(px(corner_y))
-            },
-        ).child(
-            svg()
-                .path(path)
-                .size(px(CORNER_SIZE))
-                .text_color(rgba(0x000000ff)),
-        )
+        div()
+            .relative()
+            .with_animation(
+                (id, if closing { 1usize } else { 0usize }),
+                anim,
+                move |el, delta| {
+                    let travel_ratio = if closing {
+                        close_start_ratio * (1.0 - delta)
+                    } else {
+                        start_ratio + (1.0 - start_ratio) * delta
+                    };
+                    let corner_y = -(1.0 - travel_ratio) * CORNER_SIZE;
+                    el.top(px(corner_y))
+                },
+            )
+            .child(
+                svg()
+                    .path(path)
+                    .size(px(CORNER_SIZE))
+                    .text_color(rgba(0x000000ff)),
+            )
     };
 
     let body_anim = animation.clone();
@@ -353,18 +361,62 @@ pub fn wrap_widget_animation_with_corners(
         )
         .child(body);
 
-    let _ = anim_suffix;
-
     div()
         .size_full()
         .overflow_hidden()
         .flex()
         .flex_row()
         .items_start()
-        .child(make_corner("corner-left", "icons/corner-left.svg"))
+        .when(show_left, |el| {
+            el.child(make_corner("corner-left", "icons/corner-left.svg"))
+        })
         .child(animated_body)
-        .when(!flush_right, |el| {
+        .when(show_right, |el| {
             el.child(make_corner("corner-right", "icons/corner-right.svg"))
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn easing_curves_are_normalized_and_monotonic() {
+        assert_eq!(close_ease(0.0), 0.0);
+        assert_eq!(close_ease(1.0), 1.0);
+        assert!((close_ease(0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(macos_swipe_ease(0.0), 0.0);
+        assert_eq!(macos_swipe_ease(1.0), 1.0);
+
+        let mut prev_c = -1.0_f32;
+        let mut prev_m = -1.0_f32;
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            let c = close_ease(t);
+            let m = macos_swipe_ease(t);
+            assert!(c >= prev_c && c <= 1.0);
+            assert!(m >= prev_m && m <= 1.0);
+            prev_c = c;
+            prev_m = m;
+        }
+    }
+
+    #[test]
+    fn swipe_close_thresholds_behave_consistently() {
+        clear_swipe_state();
+        assert!(!update_swipe_close_drag(200.0, 195.0, 300.0));
+        assert!(get_swipe_drag_y().is_none());
+
+        assert!(update_swipe_close_drag(200.0, 150.0, 300.0));
+        assert_eq!(get_swipe_drag_y(), Some(250.0));
+
+        // Release below threshold: does not close, transitions to Settling
+        assert!(!finish_swipe_close(200.0, 150.0));
+        assert!(get_swipe_drag_y().is_none());
+
+        // Release at/above threshold: closes
+        assert!(finish_swipe_close(200.0, 200.0 - SWIPE_CLOSE_THRESHOLD_PX));
+        clear_swipe_state();
+    }
 }

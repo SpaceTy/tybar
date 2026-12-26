@@ -1,16 +1,10 @@
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{
-    canvas, div, point, px, rgb, rgba, svg, Context, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Subscription, Window,
-};
+use gpui::{canvas, div, point, px, rgb, rgba, svg, Context, FontWeight, PathBuilder, Render, Subscription, Window};
 
 use crate::battery::{now_unix_secs, BatterySample};
-use crate::ui::{
-    finish_swipe_close, update_swipe_close_drag, wrap_widget_animation_with_corners,
-    WIDGET_CLOSE_DURATION,
-};
+use crate::ui::popup::{PopupCorners, PopupLifecycle};
 
 pub const BATTERY_WIDGET_WIDTH: f32 = 340.0;
 const PADDING: f32 = 12.0;
@@ -25,15 +19,11 @@ pub const BATTERY_WIDGET_HEIGHT: f32 =
 const WINDOW_24H_SECS: f64 = 24.0 * 60.0 * 60.0;
 
 pub struct BatteryWidget {
-    samples: Vec<BatterySample>,
+    samples: Arc<Vec<BatterySample>>,
     battery_pct: u32,
     battery_charging: bool,
     battery_plugged: bool,
-    mouse_down: bool,
-    swipe_start_y: Option<f32>,
-    was_active: bool,
-    close_started: Option<Instant>,
-    flush_right: bool,
+    popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -55,96 +45,31 @@ impl BatteryWidget {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        samples: Vec<BatterySample>,
+        samples: Arc<Vec<BatterySample>>,
         battery_pct: u32,
         battery_charging: bool,
         battery_plugged: bool,
-        flush_right: bool,
+        corners: PopupCorners,
     ) -> Self {
         let mut this = Self {
             samples,
             battery_pct,
             battery_charging,
             battery_plugged,
-            mouse_down: false,
-            swipe_start_y: None,
-            was_active: window.is_window_active(),
-            close_started: None,
-            flush_right,
+            popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-                return;
-            }
-            if !this.was_active {
-                return;
-            }
-            if !this.mouse_down {
-                this.start_close(window, cx);
-                return;
-            }
-
-            cx.spawn_in(window, async move |this, cx| {
-                for _ in 0..10 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let should_stop = match this.update_in(cx, |this, window, cx| {
-                        if window.is_window_active() {
-                            return true;
-                        }
-                        if !this.mouse_down {
-                            this.start_close(window, cx);
-                            return true;
-                        }
-                        false
-                    }) {
-                        Ok(stop) => stop,
-                        Err(_) => true,
-                    };
-                    if should_stop {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-        this._subscriptions.push(activation_subscription);
+        this._subscriptions
+            .push(PopupLifecycle::observe_activation(window, cx, |w| {
+                &mut w.popup
+            }));
 
         this
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_started.is_some() {
-            return;
-        }
-        self.close_started = Some(Instant::now());
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(WIDGET_CLOSE_DURATION)
-                .await;
-            let _ = this.update_in(cx, |_this, window, _cx| {
-                window.remove_window();
-            });
-        })
-        .detach();
-    }
-
-    fn finish_pointer(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse_down = false;
-        let Some(start_y) = self.swipe_start_y.take() else {
-            return;
-        };
-        if finish_swipe_close(start_y, y) {
-            self.start_close(window, cx);
-        } else {
-            cx.notify();
-        }
+        self.popup.start_close(window, cx);
     }
 
     fn render_graph(&self, accent: gpui::Rgba) -> impl IntoElement {
@@ -170,15 +95,15 @@ impl BatteryWidget {
                         let plot_w = (w - pad_x * 2.0).max(1.0);
                         let plot_h = (h - pad_y * 2.0).max(1.0);
 
-                        // Horizontal grid lines at 0%, 50%, 100%
+                        // Horizontal grid lines at 0%, 50%, 100% (batched into one path)
+                        let mut grid = PathBuilder::stroke(px(1.0));
                         for level in [0.0_f32, 0.5, 1.0] {
                             let y = bounds.origin.y + px(pad_y + (1.0 - level) * plot_h);
-                            let mut grid = PathBuilder::stroke(px(1.0));
                             grid.move_to(point(bounds.origin.x + px(pad_x), y));
                             grid.line_to(point(bounds.origin.x + px(pad_x + plot_w), y));
-                            if let Ok(path) = grid.build() {
-                                window.paint_path(path, rgba(0xffffff1a));
-                            }
+                        }
+                        if let Ok(path) = grid.build() {
+                            window.paint_path(path, rgba(0xffffff1a));
                         }
 
                         if samples.len() >= 2 {
@@ -236,52 +161,25 @@ impl Render for BatteryWidget {
             "Last 24h"
         };
 
-        let body = div()
-            .id("battery-widget-root")
-            .w_full()
-            .h_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .p(px(PADDING))
-            .gap(px(GAP))
-            .when(self.flush_right, |el| el.rounded_bl(px(12.)))
-            .when(!self.flush_right, |el| el.rounded_b(px(12.)))
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.mouse_down = true;
-                    this.swipe_start_y = Some(event.position.y.as_f32());
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                if let Some(start_y) = this.swipe_start_y {
-                    if update_swipe_close_drag(
-                        start_y,
-                        event.position.y.as_f32(),
-                        BATTERY_WIDGET_HEIGHT,
-                    ) {
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.finish_pointer(event.position.y.as_f32(), window, cx);
-                }),
-            )
+        let body = PopupLifecycle::attach_swipe_handlers(
+            self.popup
+                .corners
+                .apply_bottom_rounding(
+                    div()
+                        .id("battery-widget-root")
+                        .w_full()
+                        .h_full()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .p(px(PADDING))
+                        .gap(px(GAP)),
+                )
+                .bg(rgba(0x000000ff))
+                .text_color(rgb(0xffffff)),
+            cx,
+            |w| &mut w.popup,
+        )
             .child(
                 div()
                     .h(px(HEADER_HEIGHT))
@@ -332,12 +230,7 @@ impl Render for BatteryWidget {
                     ),
             );
 
-        wrap_widget_animation_with_corners(
-            "battery-widget",
-            self.close_started.is_some(),
-            BATTERY_WIDGET_HEIGHT,
-            self.flush_right,
-            body,
-        )
+        self.popup
+            .wrap_panel("battery-widget", BATTERY_WIDGET_HEIGHT, body)
     }
 }
