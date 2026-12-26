@@ -3,14 +3,15 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, linear_color_stop, linear_gradient, px, rgb, rgba, svg, App, ClickEvent, Context,
+    div, linear_color_stop, linear_gradient, px, rgb, rgba, svg, AnimationExt, App, ClickEvent,
+    Context,
     FontWeight, MouseButton, MouseDownEvent, MouseUpEvent, Render, Subscription, Window,
 };
 use bluer::Address;
 
 use crate::bluetooth::{BluetoothDevice, BluetoothService};
 use crate::ui::device_row::{render_device_row, render_switch};
-use crate::ui::{wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
+use crate::ui::{close_ease, wrap_widget_animation_with_corners, WIDGET_CLOSE_DURATION};
 
 const HEADER_HEIGHT: f32 = 50.0;
 pub const BLUETOOTH_PADDING: f32 = 8.0;
@@ -25,6 +26,8 @@ pub struct BluetoothWidget {
     powered: bool,
     devices: Vec<BluetoothDevice>,
     refreshing: bool,
+    last_updated: Instant,
+    resize_anim: Option<(f32, f32, f32, f32, Instant)>,
     mouse_down: bool,
     swipe_start: Option<(f32, Instant)>,
     swipe_ignore: bool,
@@ -58,6 +61,66 @@ fn icon_button(
         )
 }
 
+fn format_elapsed(since: Instant) -> String {
+    let secs = since.elapsed().as_secs();
+    if secs < 60 {
+        format!("{secs}")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
+fn refresh_button(
+    id: &'static str,
+    spinning: bool,
+    last_updated: Instant,
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let icon = svg()
+        .path("icons/refresh.svg")
+        .size(px(22.))
+        .text_color(rgb(0xffffff));
+
+    let icon_el: gpui::AnyElement = if spinning {
+        icon.with_animation(
+            (id, 1usize),
+            gpui::Animation::new(Duration::from_millis(1800)).repeat(),
+            |el, delta| el.with_transformation(gpui::Transformation::rotate(gpui::percentage(delta))),
+        )
+        .into_any_element()
+    } else {
+        icon.into_any_element()
+    };
+
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(0xffffff1a)))
+        .active(|style| style.opacity(0.7))
+        .on_click(listener)
+        .child(icon_el)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(8.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(0xffffff))
+                .child(format_elapsed(last_updated)),
+        )
+}
+
 impl BluetoothWidget {
     pub fn new(
         window: &mut Window,
@@ -65,14 +128,17 @@ impl BluetoothWidget {
         bluetooth_service: Arc<Mutex<BluetoothService>>,
         bluetooth_enabled: bool,
         powered: bool,
+        devices: Vec<BluetoothDevice>,
         flush_right: bool,
     ) -> Self {
         let mut this = Self {
             bluetooth_service,
             bluetooth_enabled,
             powered,
-            devices: Vec::new(),
+            devices,
             refreshing: false,
+            last_updated: Instant::now(),
+            resize_anim: None,
             mouse_down: false,
             swipe_start: None,
             swipe_ignore: false,
@@ -139,6 +205,25 @@ impl BluetoothWidget {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        if !this.refreshing {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         this
     }
 
@@ -165,6 +250,7 @@ impl BluetoothWidget {
             return;
         }
         self.refreshing = true;
+        cx.notify();
 
         let refresh_start = Instant::now();
         let service = self.bluetooth_service.clone();
@@ -187,9 +273,17 @@ impl BluetoothWidget {
                 })
                 .await;
 
+            let elapsed = refresh_start.elapsed();
+            if elapsed < Duration::from_millis(600) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600) - elapsed)
+                    .await;
+            }
+
             let row_count = devices.len();
             let _ = this.update(cx, |this, cx| {
                 this.devices = devices;
+                this.last_updated = Instant::now();
                 if update_power {
                     this.powered = actual_powered;
                 }
@@ -363,9 +457,10 @@ impl BluetoothWidget {
                     }),
             )
             .child(div().flex_1())
-            .child(icon_button(
+            .child(refresh_button(
                 "refresh-button",
-                "icons/refresh.svg",
+                self.refreshing,
+                self.last_updated,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     println!("Refresh clicked");
                     this.refresh_devices(cx);
@@ -429,10 +524,12 @@ impl BluetoothWidget {
         }
 
         let swipe_distance = start_y - y;
-        let swipe_time = started_at.elapsed().as_secs_f64();
-        if swipe_distance > 150.0 && swipe_time < 0.5 {
-            println!("Swipe up detected - closing");
+        let _swipe_time = started_at.elapsed().as_secs_f64();
+        if swipe_distance >= 80.0 {
             self.start_close(window, cx);
+        } else {
+            crate::ui::set_swipe_drag_y(None);
+            cx.notify();
         }
     }
 }
@@ -444,10 +541,37 @@ impl Render for BluetoothWidget {
             let target_w = crate::bluetooth_widget_width(&self.devices, window) + fillet_extra;
             let target_h = crate::bluetooth_widget_height(self.devices.len(), 400.0);
             let current = window.viewport_size();
-            if (f32::from(current.width) - target_w).abs() > 0.5
-                || (f32::from(current.height) - target_h).abs() > 0.5
-            {
-                window.resize(gpui::size(px(target_w), px(target_h)));
+            let cur_w = f32::from(current.width);
+            let cur_h = f32::from(current.height);
+
+            let needs_new_anim = match self.resize_anim {
+                Some((_, _, to_w, to_h, _)) => {
+                    (to_w - target_w).abs() > 0.5 || (to_h - target_h).abs() > 0.5
+                }
+                None => (cur_w - target_w).abs() > 0.5 || (cur_h - target_h).abs() > 0.5,
+            };
+            if needs_new_anim {
+                self.resize_anim = Some((cur_w, cur_h, target_w, target_h, Instant::now()));
+            }
+
+            if let Some((from_w, from_h, to_w, to_h, started)) = self.resize_anim {
+                let raw_t = started.elapsed().as_secs_f32() / WIDGET_CLOSE_DURATION.as_secs_f32();
+                if raw_t >= 1.0 {
+                    window.resize(gpui::size(px(to_w), px(to_h)));
+                    self.resize_anim = None;
+                } else {
+                    let eased = close_ease(raw_t);
+                    let w = (from_w + (to_w - from_w) * eased).round();
+                    let h = (from_h + (to_h - from_h) * eased).round();
+                    window.resize(gpui::size(px(w), px(h)));
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                        let _ = this.update(cx, |_this, cx| cx.notify());
+                    })
+                    .detach();
+                }
             }
         }
 
@@ -470,12 +594,24 @@ impl Render for BluetoothWidget {
                     this.mouse_down = true;
                     let y = event.position.y.as_f32();
                     this.swipe_start = Some((y, Instant::now()));
-                    this.swipe_ignore = y > HEADER_HEIGHT;
-                    if this.swipe_ignore {
-                        println!("Swipe ignored: drag started in list area at y={:.0}", y);
-                    }
+                    this.swipe_ignore = false;
                 }),
             )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                if !this.mouse_down || event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let Some((start_y, _)) = this.swipe_start else {
+                    return;
+                };
+                let y = event.position.y.as_f32();
+                let dy = start_y - y;
+                if dy >= 10.0 {
+                    let h = window.viewport_size().height.as_f32();
+                    crate::ui::set_swipe_drag_y(Some((h - dy).clamp(0.0, h)));
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
@@ -484,10 +620,8 @@ impl Render for BluetoothWidget {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
-                    this.mouse_down = false;
-                    this.swipe_start = None;
-                    this.swipe_ignore = false;
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_pointer(event.position.y.as_f32(), window, cx);
                 }),
             )
             .child(self.render_header(cx))
