@@ -38,7 +38,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -364,6 +364,8 @@ pub(crate) struct WaylandClientState {
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    active_touch: Option<(i32, WaylandWindowStatePtr, Point<Pixels>)>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -1070,6 +1072,8 @@ impl WaylandConnection {
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            wl_touch: None,
+            active_touch: None,
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -2028,6 +2032,154 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                let touch = seat.get_touch(qh, ());
+
+                if let Some(wl_touch) = &state.wl_touch {
+                    wl_touch.release();
+                }
+
+                state.wl_touch = Some(touch);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+
+        let log_touch = |msg: &str| {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/tybar-input.log")
+            {
+                let _ = writeln!(f, "[wl_touch] {msg}");
+            }
+        };
+
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                log_touch(&format!("Down id={id} x={x:.1} y={y:.1} active={}", state.active_touch.is_some()));
+                if state.active_touch.is_some() {
+                    return;
+                }
+                let position = point(px(x as f32), px(y as f32));
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                state.serial_tracker.update_with_focused_surface(
+                    SerialKind::MousePress,
+                    serial,
+                    Some(window.surface()),
+                );
+                state.mouse_location = Some(position);
+                state.mouse_focused_window = Some(window.clone());
+                state.button_pressed = Some(MouseButton::Left);
+                state.active_touch = Some((id, window.clone(), position));
+                let modifiers = state.modifiers;
+                state.click.last_click = Instant::now();
+                state.click.last_mouse_button = Some(MouseButton::Left);
+                state.click.last_location = position;
+                state.click.current_count = 1;
+                drop(state);
+
+                window.set_hovered(true);
+
+                window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }));
+                window.handle_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                log_touch(&format!("Motion id={id} x={x:.1} y={y:.1}"));
+                let position = point(px(x as f32), px(y as f32));
+                let window = {
+                    let Some((active_id, window, last_position)) = state.active_touch.as_mut()
+                    else {
+                        return;
+                    };
+                    if *active_id != id {
+                        return;
+                    }
+                    *last_position = position;
+                    window.clone()
+                };
+                state.mouse_location = Some(position);
+                let modifiers = state.modifiers;
+                drop(state);
+
+                window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers,
+                }));
+            }
+            wl_touch::Event::Up { id, .. } => {
+                log_touch(&format!("Up id={id}"));
+                if !state
+                    .active_touch
+                    .as_ref()
+                    .is_some_and(|(active_id, _, _)| *active_id == id)
+                {
+                    return;
+                }
+                let Some((_, window, position)) = state.active_touch.take() else {
+                    return;
+                };
+                state.button_pressed = None;
+                let modifiers = state.modifiers;
+                drop(state);
+
+                window.handle_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }));
+            }
+            wl_touch::Event::Cancel => {
+                log_touch("Cancel");
+                let Some((_, window, position)) = state.active_touch.take() else {
+                    return;
+                };
+                state.button_pressed = None;
+                let modifiers = state.modifiers;
+                drop(state);
+
+                window.handle_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }));
+            }
+            _ => {}
         }
     }
 }

@@ -112,6 +112,7 @@ pub struct TopBar {
     wifi_window: Option<WindowHandle<WifiWidget>>,
     wifi_service: Arc<Mutex<WifiService>>,
     swipe_start: Option<(f32, f32, Instant)>,
+    swipe_target: Option<&'static str>,
     config: Config,
 }
 
@@ -152,6 +153,7 @@ impl TopBar {
             wifi_window: None,
             wifi_service: Arc::new(Mutex::new(WifiService::new())),
             swipe_start: None,
+            swipe_target: None,
             config,
         };
 
@@ -437,6 +439,84 @@ impl TopBar {
         .detach();
 
         this
+    }
+
+    fn notify_swipe_widget(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
+        match target {
+            "network" => {
+                if let Some(h) = &self.wifi_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.wifi_window = None;
+                }
+            }
+            "bluetooth" => {
+                if let Some(h) = &self.bt_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.bt_window = None;
+                }
+            }
+            "hardware" => {
+                if let Some(h) = &self.hw_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.hw_window = None;
+                }
+            }
+            "clock" => {
+                if let Some(h) = &self.time_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.time_window = None;
+                }
+            }
+            "exit" => {
+                if let Some(h) = &self.control_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.control_window = None;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn close_swipe_widget(&mut self, target: &str, cx: &mut Context<Self>) {
+        match target {
+            "network" => {
+                if let Some(h) = self.wifi_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "bluetooth" => {
+                if let Some(h) = self.bt_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "hardware" => {
+                if let Some(h) = self.hw_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "clock" => {
+                if let Some(h) = self.time_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            "exit" => {
+                if let Some(h) = self.control_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn record_position(&mut self, name: &str, event: &MouseDownEvent) -> ElementPosition {
@@ -1523,6 +1603,123 @@ impl Render for TopBar {
             }
         }
 
+        let entity = cx.entity().clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
+            if event.button == MouseButton::Left {
+                let _ = entity.update(cx, |this, _| {
+                    let x = event.position.x.as_f32();
+                    let y = event.position.y.as_f32();
+                    this.swipe_start = Some((x, y, Instant::now()));
+                    this.swipe_target = None;
+                });
+            }
+        });
+
+        let entity = cx.entity().clone();
+        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _, event_window, cx| {
+            const SWIPE_THRESHOLD_PX: f32 = 10.0;
+            let _ = entity.update(cx, |this, cx| {
+                let y = event.position.y.as_f32();
+                if event.pressed_button != Some(MouseButton::Left) {
+                    if let Some(target) = this.swipe_target.take() {
+                        crate::ui::set_swipe_drag_y(None);
+                        this.notify_swipe_widget(target, cx);
+                    }
+                    this.swipe_start = None;
+                    return;
+                }
+                let Some((start_x, start_y, _start_time)) = this.swipe_start else {
+                    return;
+                };
+                if let Some(target) = this.swipe_target {
+                    crate::ui::set_swipe_drag_y(Some(y.max(0.0)));
+                    this.notify_swipe_widget(target, cx);
+                    return;
+                }
+                let dy = y - start_y;
+                if dy < SWIPE_THRESHOLD_PX {
+                    return;
+                }
+
+                let candidates = ["network", "bluetooth", "hardware", "clock", "exit"];
+                let closest = {
+                    let bounds_map = this.pill_bounds.lock().ok();
+                    candidates
+                        .iter()
+                        .filter_map(|name| {
+                            let center_x = bounds_map
+                                .as_ref()
+                                .and_then(|m| m.get(name))
+                                .map(|b| b.origin.x.as_f32() + b.size.width.as_f32() / 2.0)
+                                .or_else(|| this.positions.get(*name).map(|p| p.click_x))?;
+                            Some((*name, center_x, (center_x - start_x).abs()))
+                        })
+                        .min_by(|a, b| a.2.total_cmp(&b.2))
+                };
+
+                let Some((target, target_x, _)) = closest else {
+                    this.swipe_start = None;
+                    return;
+                };
+                this.swipe_target = Some(target);
+                crate::ui::set_swipe_drag_y(Some(y.max(0.0)));
+
+                let synth_event = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(target_x), px(start_y)),
+                    modifiers: event.modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                match target {
+                    "network" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_wifi_widget(&synth_event, event_window, cx);
+                        }
+                    }
+                    "bluetooth" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_bluetooth_widget(&synth_event, event_window, cx);
+                        }
+                    }
+                    "hardware" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_hardware_widget(&synth_event, cx);
+                        }
+                    }
+                    "clock" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_time_widget(&synth_event, cx);
+                        }
+                    }
+                    "exit" => {
+                        if !this.notify_swipe_widget(target, cx) {
+                            this.toggle_control_widget(&synth_event, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        });
+
+        let entity = cx.entity().clone();
+        window.on_mouse_event(move |event: &gpui::MouseUpEvent, _, _, cx| {
+            if event.button == MouseButton::Left {
+                let _ = entity.update(cx, |this, cx| {
+                    this.swipe_start = None;
+                    if let Some(target) = this.swipe_target.take() {
+                        let last_y = crate::ui::get_swipe_drag_y().unwrap_or(0.0);
+                        if last_y < 100.0 {
+                            this.close_swipe_widget(target, cx);
+                        } else {
+                            crate::ui::set_swipe_drag_y(None);
+                            this.notify_swipe_widget(target, cx);
+                        }
+                    }
+                });
+            }
+        });
+
         div()
             .flex()
             .flex_row()
@@ -1541,110 +1738,8 @@ impl Render for TopBar {
                 cx.listener(|this, event: &MouseDownEvent, _, _| {
                     let x = event.position.x.as_f32();
                     let y = event.position.y.as_f32();
-                    log_input(&format!(
-                        "mouse_down left x={x:.1} y={y:.1} known_positions={}",
-                        this.positions.len()
-                    ));
                     this.swipe_start = Some((x, y, Instant::now()));
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                const SWIPE_THRESHOLD_PX: f32 = 10.0;
-                let x = event.position.x.as_f32();
-                let y = event.position.y.as_f32();
-                if event.pressed_button.is_some() || this.swipe_start.is_some() {
-                    log_input(&format!(
-                        "mouse_move x={x:.1} y={y:.1} pressed={:?} swipe_active={}",
-                        event.pressed_button,
-                        this.swipe_start.is_some()
-                    ));
-                }
-                if event.pressed_button != Some(MouseButton::Left) {
-                    this.swipe_start = None;
-                    return;
-                }
-                let Some((start_x, start_y, start_time)) = this.swipe_start else {
-                    return;
-                };
-                let dy = y - start_y;
-                if dy < SWIPE_THRESHOLD_PX {
-                    return;
-                }
-                this.swipe_start = None;
-                let elapsed_secs = start_time.elapsed().as_secs_f32().max(0.001);
-                let velocity = (dy / elapsed_secs).max(0.0);
-                let duration = crate::ui::swipe_open_duration(velocity);
-                crate::ui::set_next_open_duration(duration);
-
-                let candidates = ["network", "bluetooth", "hardware", "clock", "exit"];
-                let closest = {
-                    let bounds_map = this.pill_bounds.lock().ok();
-                    candidates
-                        .iter()
-                        .filter_map(|name| {
-                            let center_x = bounds_map
-                                .as_ref()
-                                .and_then(|m| m.get(name))
-                                .map(|b| b.origin.x.as_f32() + b.size.width.as_f32() / 2.0)
-                                .or_else(|| this.positions.get(*name).map(|p| p.click_x))?;
-                            Some((*name, center_x, (center_x - start_x).abs()))
-                        })
-                        .min_by(|a, b| a.2.total_cmp(&b.2))
-                };
-
-                log_input(&format!(
-                    "swipe_trigger start=({start_x:.1},{start_y:.1}) dy={dy:.1} v={velocity:.0}px/s dur={:?} closest={closest:?}",
-                    duration
-                ));
-
-                let Some((target, target_x, _)) = closest else {
-                    return;
-                };
-                let synth_event = MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: point(px(target_x), px(start_y)),
-                    modifiers: event.modifiers,
-                    click_count: 1,
-                    first_mouse: false,
-                };
-                match target {
-                    "network" => {
-                        if this.wifi_window.is_none() {
-                            this.toggle_wifi_widget(&synth_event, window, cx);
-                        }
-                    }
-                    "bluetooth" => {
-                        if this.bt_window.is_none() {
-                            this.toggle_bluetooth_widget(&synth_event, window, cx);
-                        }
-                    }
-                    "hardware" => {
-                        if this.hw_window.is_none() {
-                            this.toggle_hardware_widget(&synth_event, cx);
-                        }
-                    }
-                    "clock" => {
-                        if this.time_window.is_none() {
-                            this.toggle_time_widget(&synth_event, cx);
-                        }
-                    }
-                    "exit" => {
-                        if this.control_window.is_none() {
-                            this.toggle_control_widget(&synth_event, cx);
-                        }
-                    }
-                    _ => {}
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
-                    log_input(&format!(
-                        "mouse_up left x={:.1} y={:.1}",
-                        event.position.x.as_f32(),
-                        event.position.y.as_f32()
-                    ));
-                    this.swipe_start = None;
+                    this.swipe_target = None;
                 }),
             )
             .child(left_row)
