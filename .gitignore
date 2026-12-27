@@ -1,4 +1,4 @@
-# Rust
+# rust
 /target/
 Cargo.lock
 **/*.rs.bk
@@ -31,6 +31,12 @@ Cargo.lock
 *.a
 *.so
 *.dylib
+
+# Arch packaging build artifacts
+/packaging/arch/pkg/
+/packaging/arch/src/
+/packaging/arch/tybar/
+/packaging/arch/*.pkg.tar.*
 
 # OS
 Thumbs.db

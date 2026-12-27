@@ -1,0 +1,17 @@
+[Unit]
+Description=Tybar Wayland status bar and file chooser portal
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.tybar
+Slice=session.slice
+ExecStart=@BINDIR@/tybar
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

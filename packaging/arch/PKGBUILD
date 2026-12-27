@@ -1,0 +1,66 @@
+# Maintainer: SpaceTy <peselis20100@gmail.com>
+pkgname=tybar
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='GPUI-based Wayland status bar, popup widgets, and XDG file chooser portal'
+arch=('x86_64')
+url='https://github.com/SpaceTy/tybar'
+license=('custom')
+depends=(
+  'dbus'
+  'fontconfig'
+  'gcc-libs'
+  'glibc'
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'systemd-libs'
+  'vulkan-icd-loader'
+  'wayland'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'pkgconf'
+)
+optdepends=(
+  'bluez: Bluetooth device management'
+  'brightnessctl: screen and keyboard backlight controls'
+  'elephant: application launcher backend'
+  'libnotify: timer notifications'
+  'libpulse: audio volume and device switching (pactl)'
+  'networkmanager: Wi-Fi widget (nmcli)'
+  'niri: workspace and keyboard layout integration'
+  'pacman-contrib: Arch updates widget (checkupdates)'
+  'wireplumber: audio mute and volume controls (wpctl)'
+  'xdg-desktop-portal: Quickfiles file chooser portal'
+)
+options=('!lto' '!debug')
+
+pkgver() {
+  cd "$startdir/../.."
+  sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1
+}
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/tybar "$pkgdir/usr/bin/tybar"
+
+  install -Dm644 resources/tybar.service \
+    "$pkgdir/usr/lib/systemd/user/tybar.service"
+  sed -i 's|@BINDIR@|/usr/bin|g' \
+    "$pkgdir/usr/lib/systemd/user/tybar.service"
+
+  install -Dm644 resources/org.freedesktop.impl.portal.desktop.tybar.service \
+    "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.tybar.service"
+  sed -i 's|@BINDIR@|/usr/bin|g' \
+    "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.tybar.service"
+
+  install -Dm644 resources/tybar.portal \
+    "$pkgdir/usr/share/xdg-desktop-portal/portals/tybar.portal"
+}
