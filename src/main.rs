@@ -85,11 +85,11 @@ pub fn bluetooth_widget_height(device_count: usize, max_height: f32) -> f32 {
     (base_height + content).min(max_height).round()
 }
 
-fn measure_text_width(
+pub fn measure_text_width_with_system(
     text: &str,
     font_size: f32,
     font_weight: gpui::FontWeight,
-    window: &gpui::Window,
+    text_system: &gpui::WindowTextSystem,
 ) -> f32 {
     if text.is_empty() {
         return 0.0;
@@ -98,18 +98,31 @@ fn measure_text_width(
         weight: font_weight,
         ..Default::default()
     };
-    let run = gpui::TextRun {
-        len: text.len(),
-        font,
-        color: gpui::black().into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window
-        .text_system()
-        .shape_line(text.to_string().into(), px(font_size), &[run], None);
-    f32::from(shaped.width)
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let run = gpui::TextRun {
+                len: line.len(),
+                font: font.clone(),
+                color: gpui::black().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped =
+                text_system.shape_line(line.to_string().into(), px(font_size), &[run], None);
+            f32::from(shaped.width)
+        })
+        .fold(0.0, f32::max)
+}
+
+pub fn measure_text_width(
+    text: &str,
+    font_size: f32,
+    font_weight: gpui::FontWeight,
+    window: &gpui::Window,
+) -> f32 {
+    measure_text_width_with_system(text, font_size, font_weight, window.text_system())
 }
 
 pub fn bluetooth_widget_width(
@@ -169,23 +182,34 @@ pub fn build_bluetooth_window_options(
     )
 }
 
-pub fn build_launcher_window_options(cx: &App, item_count: usize) -> (WindowOptions, f32) {
-    let max_height = cx
-        .primary_display()
+pub fn launcher_max_height(cx: &App) -> f32 {
+    cx.primary_display()
         .map(|d| (d.bounds().size.height.as_f32() - 64.0).max(200.0))
-        .unwrap_or(520.0);
-    let height = crate::ui::launcher_window::launcher_widget_height(item_count, max_height);
+        .unwrap_or(520.0)
+}
+
+pub fn build_launcher_window_options(
+    cx: &App,
+    apps: &[Arc<crate::launcher::AppEntry>],
+) -> (WindowOptions, f32) {
+    let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
+    let content_width =
+        crate::ui::launcher_window::launcher_widget_width_with_system(apps, "", 0, &text_system);
+    let height = crate::ui::launcher_window::launcher_widget_height(
+        apps.len(),
+        launcher_max_height(cx),
+    );
     let options = build_popup_window_options(
         cx,
         PopupWindowSpec {
             namespace: "launcher-widget",
             app_id: "com.launcherwidget",
-            content_width: crate::ui::launcher_window::LAUNCHER_PANEL_WIDTH,
+            content_width,
             height,
             corners: PopupCorners::Both,
             horizontal: PopupHorizontal::Center,
             layer: Layer::Top,
-            is_resizable: false,
+            is_resizable: true,
         },
     );
     (options, height)

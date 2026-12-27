@@ -25,12 +25,14 @@ All popup widgets share one tested implementation in [popup.rs](src/ui/popup.rs)
    - Use `SliderCoalescer` in [popup.rs](src/ui/popup.rs) for any subprocess-backed slider so high-rate pointer drags stay at 120 FPS without spawning subprocess storms.
    - Never block the UI thread when opening popups: fetch D-Bus/CLI data on `cx.background_executor()` before calling `cx.open_window(...)` so the first frame has exact dimensions without stuttering.
 
-## Exact sizing — measure real sizes, never estimate
+## Exact & dynamic content sizing — measure real sizes, fit content live
 
-Size every layer-shell popup window to its exact content height and measured width:
-- Give every section a shared, explicit height constant (`PADDING`, `HEADER_ROW_HEIGHT`, `GAP`, `DIVIDER_HEIGHT`, `EMPTY_HEIGHT`, `ROW_HEIGHT`) and use fixed `.h(px(ROW_HEIGHT))` on rows.
+**All popup widgets must dynamically change their size to fit their content:**
+- Every widget must open at its exact measured content width and content height **and** dynamically resize whenever its content changes while open (filtering/searching, list refreshes, empty states, section toggles, or async updates), animating smoothly at 120 FPS via `ResizeAnimator` in [popup.rs](src/ui/popup.rs) (guarded by `!self.popup.is_closing()`). Widgets must never leave blank dead space from a previous larger state or clip/squish content into a stale smaller window.
+- Give every section a shared, explicit height constant (`PADDING`, `HEADER_ROW_HEIGHT`, `GAP`, `DIVIDER_HEIGHT`, `EMPTY_HEIGHT`, `ROW_HEIGHT`) and use fixed `.h(px(ROW_HEIGHT))` on rows. Put `.flex_none()` on fixed-height headers, dividers, and rows (and `.min_h_0().overflow_hidden()` on list containers) so items never squish vertically while `ResizeAnimator` transitions between heights.
 - For list widgets, fetch the initial item list in the background before opening the window so the first frame is already the right height.
-- Do not estimate text widths (`chars * px_per_char`). Measure real sizes with `window.text_system().shape_line(...)` (see `measure_text_width`, `bluetooth_widget_width`, and `wifi_widget_width` in [main.rs](src/main.rs)) and cache the result so `render()` does not re-shape text every frame.
+- Do not estimate text widths (`chars * px_per_char`). Measure real sizes with `window.text_system().shape_line(...)` (see `measure_text_width`, `bluetooth_widget_width`, and `wifi_widget_width` in [main.rs](src/main.rs), and `launcher_widget_width` in [launcher_window.rs](src/ui/launcher_window.rs)) and cache `(target_w, target_h)` (e.g. `cached_target_size: Option<(f32, f32)>`), invalidating only when the content, query, or visible slice changes so `render()` does not re-shape text on every frame or cursor blink.
+- For retained/reusable surfaces (such as the prewarmed launcher), resize to the fresh content's target dimensions before `window.set_layer_popup_visible(true)` so reopening starts directly at the new session's exact size.
 
 ## Assets
 

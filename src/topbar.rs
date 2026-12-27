@@ -1303,12 +1303,7 @@ impl TopBar {
 
     fn create_launcher(&mut self, hidden: bool, cx: &mut Context<Self>) {
         let initial_apps = self.launcher_apps.clone();
-        let initial_count = if initial_apps.is_empty() {
-            crate::ui::launcher_window::LAUNCHER_MAX_VISIBLE_ROWS
-        } else {
-            initial_apps.len()
-        };
-        let (mut options, _) = crate::build_launcher_window_options(cx, initial_count);
+        let (mut options, _) = crate::build_launcher_window_options(cx, &initial_apps);
         let (start, ready) = if hidden {
             let WindowKind::LayerShell(layer) = &mut options.kind else { return };
             layer.keyboard_interactivity = KeyboardInteractivity::None;
@@ -1365,6 +1360,15 @@ impl TopBar {
                     widget.start_close(window, cx);
                     return true;
                 }
+                let (target_w, target_h) = crate::ui::launcher_window::launcher_target_window_size(
+                    apps,
+                    "",
+                    0,
+                    PopupCorners::Both,
+                    window,
+                    cx,
+                );
+                window.resize(gpui::size(px(target_w), px(target_h)));
                 window.set_layer_popup_visible(true);
                 window.replace_root(cx, |window, cx| {
                     LauncherWidget::new(window, cx, apps.clone(), LauncherStart::Reopen)

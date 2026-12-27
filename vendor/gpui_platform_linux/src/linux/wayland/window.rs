@@ -1821,9 +1821,14 @@ impl PlatformWindow for WaylandWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.borrow();
 
-        if let Some(layer_surface) = state.surface_state.layer_surface() {
+        if let WaylandSurfaceState::LayerShell(layer) = &state.surface_state {
+            if layer.hidden {
+                drop(state);
+                self.0.resize(size);
+                return;
+            }
             let size = layer_shell_protocol_size(size);
-            layer_surface.set_size(size.width, size.height);
+            layer.layer_surface.set_size(size.width, size.height);
             // Wait for configure before changing the drawable size.
             state.surface.commit();
             return;
