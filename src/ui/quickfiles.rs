@@ -370,6 +370,24 @@ impl Listing {
         list.set(scan(&list.query, browse));
         list
     }
+    pub fn initial_portal(config: QuickfilesConfig, path: Option<PathBuf>, save: bool) -> Self {
+        let mut list = Self::initial(config, true);
+        if let Some(path) = path {
+            let path = if path.is_relative() {
+                PathBuf::from(&list.query).join(path)
+            } else {
+                path
+            };
+            list.query = if path.is_dir() {
+                directory(&path)
+            } else {
+                path.to_string_lossy().into_owned()
+            };
+            list.set(scan(&list.query, true));
+        }
+        let _ = save;
+        list
+    }
     fn set(&mut self, result: std::io::Result<Vec<Entry>>) {
         self.message = match result {
             Ok(rows) => {
@@ -553,6 +571,8 @@ pub struct Quickfiles {
     cached_target_size: Option<(f32, f32)>,
     resize_anim: ResizeAnimator,
     pick_tx: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
+    save: bool,
+    confirm_overwrite: Option<PathBuf>,
 }
 impl Drop for Quickfiles {
     fn drop(&mut self) {
@@ -567,6 +587,7 @@ impl Quickfiles {
         corners: PopupCorners,
         new_downloads: HashSet<PathBuf>,
         pick_tx: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
+        save: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -596,6 +617,8 @@ impl Quickfiles {
             cached_target_size: None,
             resize_anim: ResizeAnimator::default(),
             pick_tx,
+            save,
+            confirm_overwrite: None,
         };
         if this.browse {
             cx.spawn_in(window, async move |this, cx| loop {
@@ -646,6 +669,7 @@ impl Quickfiles {
             .animate_to(1.0, SELECTION_ANIM_DURATION, true, window, cx);
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.confirm_overwrite = None;
         self.selected = 0;
         self.reset_selection_animation();
         self.last_typed = Instant::now();
@@ -695,6 +719,11 @@ impl Quickfiles {
             self.start_close(w, cx);
         } else {
             let path = e.path.clone();
+            if self.save {
+                self.list.query = path.to_string_lossy().into_owned();
+                self.save_path(w, cx);
+                return;
+            }
             if let Some(tx) = self.pick_tx.take() {
                 let _ = tx.send(Some(path));
             } else {
@@ -708,10 +737,31 @@ impl Quickfiles {
             self.start_close(w, cx);
         }
     }
+    fn save_path(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let path = expand(Path::new(&self.list.query));
+        if !path.is_absolute()
+            || self.list.query.ends_with('/')
+            || path.file_name().is_none()
+            || !path.parent().is_some_and(Path::is_dir)
+            || path.is_dir()
+        {
+            return;
+        }
+        if path.exists() && self.confirm_overwrite.as_ref() != Some(&path) {
+            self.confirm_overwrite = Some(path);
+            cx.notify();
+            return;
+        }
+        if let Some(tx) = self.pick_tx.take() {
+            let _ = tx.send(Some(path));
+        }
+        self.start_close(w, cx);
+    }
     fn key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         match k.key.as_str() {
             "escape" => return self.start_close(w, cx),
+            "enter" if self.save => return self.save_path(w, cx),
             "enter" => return self.choose(self.selected, false, k.modifiers.control, w, cx),
             "delete" if !k.modifiers.control => {
                 if self.selected < self.list.entries.len() {
@@ -1072,7 +1122,9 @@ impl Render for Quickfiles {
                     .items_center()
                     .overflow_hidden()
                     .justify_center()
-                    .child(div().truncate().child(if self.browse {
+                    .child(div().truncate().child(if self.confirm_overwrite.is_some() {
+                        "File exists — press Enter again to replace".to_string()
+                    } else if self.browse {
                         l.query.clone()
                     } else {
                         String::new()

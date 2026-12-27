@@ -575,9 +575,11 @@ impl TopBar {
                         Ok(c) => c,
                         Err(_) => break,
                     };
+                    let initial_path = req.initial_path;
+                    let save = req.save;
                     let mut listing = cx
                         .background_executor()
-                        .spawn(async move { Listing::initial(config, true) })
+                        .spawn(async move { Listing::initial_portal(config, initial_path, save) })
                         .await;
                     let open = this.update(cx, |this, cx| {
                         if let Some(handle) = this.quickfiles_window.take() {
@@ -597,6 +599,7 @@ impl TopBar {
                                     corners,
                                     HashSet::new(),
                                     pick_tx,
+                                    save,
                                     window,
                                     cx,
                                 )
@@ -1746,7 +1749,7 @@ impl TopBar {
                 }
                 let (options, corners) = listing.options(pos.right_distance, window, cx);
                 Some(cx.open_window(options, move |window, cx| {
-                    cx.new(|cx| Quickfiles::new(listing, corners, new_downloads, None, window, cx))
+                    cx.new(|cx| Quickfiles::new(listing, corners, new_downloads, None, false, window, cx))
                 }))
             });
             if let Ok(Some(open)) = open {
