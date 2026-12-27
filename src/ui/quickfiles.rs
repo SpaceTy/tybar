@@ -155,14 +155,16 @@ fn expand(path: &Path) -> PathBuf {
 pub fn downloads_directory(config: &QuickfilesConfig) -> PathBuf {
     expand(&config.downloads)
 }
+fn is_partial_download(name: &str) -> bool {
+    name.ends_with(".part") || name.ends_with(".crdownload")
+}
 pub fn snapshot_downloads(dir: &Path) -> std::io::Result<HashSet<PathBuf>> {
     let mut files = HashSet::new();
     for item in std::fs::read_dir(dir)?.flatten() {
         let path = item.path();
         let name = label(&path);
         if name.starts_with('.')
-            || name.ends_with(".part")
-            || name.ends_with(".crdownload")
+            || is_partial_download(&name)
             || !item.file_type().map(|t| t.is_file()).unwrap_or(false)
         {
             continue;
@@ -273,6 +275,7 @@ impl Render for DraggedFile {
 struct Entry {
     path: PathBuf,
     folder: bool,
+    downloading: bool,
     date: SystemTime,
     score: i32,
 }
@@ -298,12 +301,13 @@ fn scan(query: &str, browse: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         };
         let Ok(meta) = path.metadata() else { continue };
-        if !browse && (meta.is_dir() || name.ends_with(".part") || name.ends_with(".crdownload")) {
+        if !browse && meta.is_dir() {
             continue;
         }
         entries.push(Entry {
             path,
             folder: meta.is_dir(),
+            downloading: !browse && is_partial_download(&name),
             date: meta
                 .created()
                 .or_else(|_| meta.modified())
@@ -1022,12 +1026,17 @@ impl Render for Quickfiles {
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().child(label(&e.path)))
-                    .child(
+                    .child(if e.downloading {
+                        div()
+                            .text_size(px(SUB_FONT))
+                            .text_color(crate::config::accent_color())
+                            .child("Downloading…")
+                    } else {
                         div()
                             .text_size(px(SUB_FONT))
                             .text_color(rgb(0x888894))
-                            .child(relative_time(e.date, now)),
-                    )
+                            .child(relative_time(e.date, now))
+                    })
             };
             let drag_file = DraggedFile {
                 path: e.path.clone(),
@@ -1040,7 +1049,27 @@ impl Render for Quickfiles {
                 highlight_active && !self.browse && self.new_downloads.contains(&e.path);
             let underline =
                 selection_underline_fraction(i, self.selected, selection_from, selection_progress);
-            let new_star: Option<gpui::AnyElement> = is_new_download.then(|| {
+            let downloading_indicator: Option<gpui::AnyElement> = e.downloading.then(|| {
+                div()
+                    .flex_none()
+                    .w(px(NEW_STAR_WIDTH))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(12.))
+                    .text_color(crate::config::accent_color())
+                    .child(div().relative().child("↓").with_animation(
+                        ("downloading-indicator", i),
+                        Animation::new(Duration::from_millis(900)).repeat(),
+                        |el, delta| {
+                            let wave = (delta * std::f32::consts::TAU).sin();
+                            let drop = wave * 2.5;
+                            let opacity = 0.55 + 0.45 * (0.5 + 0.5 * wave);
+                            el.top(px(drop)).opacity(opacity)
+                        },
+                    ))
+                    .into_any_element()
+            });
+            let new_star: Option<gpui::AnyElement> = (!e.downloading && is_new_download).then(|| {
                 div()
                     .flex_none()
                     .w(px(NEW_STAR_WIDTH))
@@ -1066,6 +1095,7 @@ impl Render for Quickfiles {
                 .gap(px(ENTRY_GAP))
                 .child(icon_el)
                 .child(text)
+                .when_some(downloading_indicator, |d, ind| d.child(ind))
                 .when_some(new_star, |d, star| d.child(star))
                 .when(underline > 0.001, |d| {
                     d.child(
@@ -1201,8 +1231,9 @@ mod tests {
         assert_eq!(label(&matches[0].path), "Extra");
         assert!(matches[1].folder);
         let recent = scan(&query, false).unwrap();
-        assert_eq!(recent.len(), 2);
+        assert_eq!(recent.len(), 4);
         assert!(recent[0].date >= recent[1].date);
+        assert_eq!(recent.iter().filter(|e| e.downloading).count(), 2);
         assert_eq!(scan(&format!("{query}."), true).unwrap().len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
