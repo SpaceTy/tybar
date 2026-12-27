@@ -1,3 +1,7 @@
+use crate::ui::clipboard_window::{
+    clipboard_widget_height, ClipboardWidget, CLIPBOARD_DIVIDER_HEIGHT, CLIPBOARD_PREVIEW_WIDTH,
+    CLIPBOARD_WIDTH,
+};
 use crate::ui::quickfiles::{Quickfiles, Listing};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -53,6 +57,7 @@ enum PopupKind {
     Hardware,
     Clock,
     Quickfiles,
+    Clipboard,
     Updates,
     Audio,
     Battery,
@@ -61,7 +66,7 @@ enum PopupKind {
 }
 
 impl PopupKind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::AppMenu,
         Self::Language,
         Self::Network,
@@ -69,6 +74,7 @@ impl PopupKind {
         Self::Hardware,
         Self::Clock,
         Self::Quickfiles,
+        Self::Clipboard,
         Self::Updates,
         Self::Audio,
         Self::Battery,
@@ -85,6 +91,7 @@ impl PopupKind {
             Self::Hardware => "hardware",
             Self::Clock => "clock",
             Self::Quickfiles => "quickfiles",
+            Self::Clipboard => "clipboard",
             Self::Updates => "updates",
             Self::Audio => "audio",
             Self::Battery => "battery",
@@ -179,6 +186,7 @@ pub struct TopBar {
     power_window: Option<WindowHandle<PowerWidget>>,
     sound_window: Option<WindowHandle<SoundWidget>>,
     quickfiles_window: Option<WindowHandle<Quickfiles>>,
+    clipboard_window: Option<WindowHandle<ClipboardWidget>>,
     new_downloads: Arc<Mutex<HashSet<PathBuf>>>,
     quickfiles_shake_gen: u64,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
@@ -242,6 +250,7 @@ impl TopBar {
             power_window: None,
             sound_window: None,
             quickfiles_window: None,
+            clipboard_window: None,
             new_downloads: Arc::new(Mutex::new(HashSet::new())),
             quickfiles_shake_gen: 0,
             updates_window: None,
@@ -1041,6 +1050,14 @@ impl TopBar {
                     self.quickfiles_window = None;
                 }
             }
+            PopupKind::Clipboard => {
+                if let Some(h) = &self.clipboard_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.clipboard_window = None;
+                }
+            }
             PopupKind::Updates => {
                 if let Some(h) = &self.updates_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
@@ -1130,6 +1147,11 @@ impl TopBar {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
+            PopupKind::Clipboard => {
+                if let Some(h) = self.clipboard_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
             PopupKind::Updates => {
                 if let Some(h) = self.updates_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
@@ -1186,6 +1208,7 @@ impl TopBar {
             PopupKind::Hardware => self.toggle_hardware_widget(synth_event, cx),
             PopupKind::Clock => self.toggle_time_widget(synth_event, cx),
             PopupKind::Quickfiles => self.toggle_quickfiles(synth_event, false, window, cx),
+            PopupKind::Clipboard => self.toggle_clipboard_widget(synth_event, cx),
             PopupKind::Updates => self.toggle_updates_widget(synth_event, cx),
             PopupKind::Battery => self.toggle_battery_widget(synth_event, window, cx),
             PopupKind::Theme => self.toggle_theme_widget(synth_event, window, cx),
@@ -1758,6 +1781,71 @@ impl TopBar {
                 }
             }
         }).detach();
+    }
+
+    fn toggle_clipboard_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(handle) = self.clipboard_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("clipboard", event, cx);
+        let display_h = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next())
+            .map(|d| f32::from(d.bounds().size.height))
+            .unwrap_or(1080.0);
+        let max_height = (display_h - 64.0).max(200.0);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, CLIPBOARD_WIDTH);
+        cx.spawn(async move |this, cx| {
+            let items = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::clipboard::query_clipboard("", crate::clipboard::DEFAULT_CLIPBOARD_LIMIT)
+                })
+                .await;
+            let open_task = this.update(cx, |this, cx| {
+                if this.clipboard_window.is_some() {
+                    return None;
+                }
+                let widget_height = clipboard_widget_height(items.len(), max_height);
+                let spec = PopupWindowSpec {
+                    namespace: "tybar-clipboard",
+                    app_id: "tybar-clipboard",
+                    content_width: CLIPBOARD_WIDTH
+                        + CLIPBOARD_PREVIEW_WIDTH
+                        + CLIPBOARD_DIVIDER_HEIGHT,
+                    height: widget_height,
+                    corners,
+                    horizontal: PopupHorizontal::Right {
+                        margin: right_margin,
+                    },
+                    layer: Layer::Top,
+                    is_resizable: false,
+                };
+                let options = build_popup_window_options(cx, spec);
+                Some(cx.open_window(options, move |window, cx| {
+                    cx.new(move |cx| {
+                        ClipboardWidget::new(window, cx, items, CLIPBOARD_WIDTH, max_height, corners)
+                    })
+                }))
+            });
+            if let Ok(Some(open_task)) = open_task {
+                if let Ok(handle) = open_task.await {
+                    let _ = this.update(cx, |this, _| {
+                        this.clipboard_window = Some(handle);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn toggle_updates_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -2813,6 +2901,21 @@ impl Render for TopBar {
             quickfiles_pill.into_any_element()
         };
         elements.insert("quickfiles", quickfiles);
+        let clipboard_pill = self
+            .module_pill(
+                "clipboard",
+                Some(("icons/clipboard.svg", crate::config::accent_rgb())),
+                "",
+                14.,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _window, cx| {
+                    this.toggle_clipboard_widget(event, cx);
+                }),
+            );
+        elements.insert("clipboard", clipboard_pill.into_any_element());
         elements.insert("updates", updates.into_any_element());
         elements.insert("audio", audio.into_any_element());
         elements.insert("bluetooth", bluetooth.into_any_element());

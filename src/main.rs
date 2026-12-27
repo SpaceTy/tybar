@@ -3,6 +3,7 @@ mod audio;
 mod battery;
 mod bluetooth;
 mod brightness;
+mod clipboard;
 mod config;
 mod language;
 mod launcher;
