@@ -1,5 +1,5 @@
 use crate::ui::quickfiles::{Quickfiles, Listing};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -179,6 +179,8 @@ pub struct TopBar {
     power_window: Option<WindowHandle<PowerWidget>>,
     sound_window: Option<WindowHandle<SoundWidget>>,
     quickfiles_window: Option<WindowHandle<Quickfiles>>,
+    new_downloads: Arc<Mutex<HashSet<PathBuf>>>,
+    quickfiles_shake_gen: u64,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
     updates_state: Arc<Mutex<UpdatesState>>,
     hw_window: Option<WindowHandle<HardwareWidget>>,
@@ -240,6 +242,8 @@ impl TopBar {
             power_window: None,
             sound_window: None,
             quickfiles_window: None,
+            new_downloads: Arc::new(Mutex::new(HashSet::new())),
+            quickfiles_shake_gen: 0,
             updates_window: None,
             updates_state: Arc::new(Mutex::new(UpdatesState::default())),
             hw_window: None,
@@ -587,7 +591,16 @@ impl TopBar {
                         let (options, corners) = listing.portal_options(right_distance, cx);
                         let pick_tx = Some(req.tx);
                         cx.open_window(options, move |window, cx| {
-                            cx.new(|cx| Quickfiles::new(listing, corners, pick_tx, window, cx))
+                            cx.new(|cx| {
+                                Quickfiles::new(
+                                    listing,
+                                    corners,
+                                    HashSet::new(),
+                                    pick_tx,
+                                    window,
+                                    cx,
+                                )
+                            })
                         })
                     });
                     if let Ok(task) = open {
@@ -708,6 +721,50 @@ impl TopBar {
                                 this.state.volume_muted = muted;
                                 cx.notify();
                             }
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Lightweight 500ms scan of the downloads folder so new files shake the
+        // topbar button and stay highlighted for a few seconds when the list opens.
+        {
+            let dir = crate::ui::quickfiles::downloads_directory(&this.config.quickfiles);
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
+            let _ = std::thread::Builder::new()
+                .name("tybar-downloads".to_string())
+                .spawn(move || {
+                    let mut known =
+                        crate::ui::quickfiles::snapshot_downloads(&dir).unwrap_or_default();
+                    loop {
+                        std::thread::sleep(Duration::from_millis(500));
+                        let Ok(current) = crate::ui::quickfiles::snapshot_downloads(&dir) else {
+                            continue;
+                        };
+                        let new_files: Vec<PathBuf> = current.difference(&known).cloned().collect();
+                        known = current;
+                        if !new_files.is_empty() && tx.unbounded_send(new_files).is_err() {
+                            break;
+                        }
+                    }
+                });
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while let Some(paths) = rx.next().await {
+                    let ok = this
+                        .update(cx, |this, cx| {
+                            if let Ok(mut new_downloads) = this.new_downloads.lock() {
+                                for path in paths {
+                                    new_downloads.insert(path);
+                                }
+                            }
+                            this.quickfiles_shake_gen = this.quickfiles_shake_gen.wrapping_add(1);
+                            cx.notify();
                         })
                         .is_ok();
                     if !ok {
@@ -1652,6 +1709,13 @@ impl TopBar {
         .detach();
     }
 
+    fn take_new_downloads(&self) -> HashSet<PathBuf> {
+        self.new_downloads
+            .lock()
+            .map(|mut new_downloads| std::mem::take(&mut *new_downloads))
+            .unwrap_or_default()
+    }
+
     fn toggle_quickfiles(&mut self, event: &MouseDownEvent, browse: bool, window: &Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.quickfiles_window.take() {
             if handle.update(cx, |w, window, cx| {
@@ -1661,6 +1725,11 @@ impl TopBar {
                 return;
             }
         }
+        let new_downloads = if browse {
+            HashSet::new()
+        } else {
+            self.take_new_downloads()
+        };
         let pos = self.record_position("quickfiles", event, cx);
         let config = self.config.quickfiles.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1673,7 +1742,7 @@ impl TopBar {
                 }
                 let (options, corners) = listing.options(pos.right_distance, window, cx);
                 Some(cx.open_window(options, move |window, cx| {
-                    cx.new(|cx| Quickfiles::new(listing, corners, None, window, cx))
+                    cx.new(|cx| Quickfiles::new(listing, corners, new_downloads, None, window, cx))
                 }))
             });
             if let Ok(Some(open)) = open {
@@ -2218,13 +2287,52 @@ impl Render for TopBar {
         );
 
         // Right: system tray
+        let show_tray_outline =
+            !s.tray_items.is_empty() && crate::config::tray_outline_enabled();
         let mut tray_row = div()
             .id("tray")
+            .relative()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.))
-            .px(px(4.));
+            .px(px(4.))
+            .when(show_tray_outline, |el| el.py(px(2.)));
+
+        if show_tray_outline {
+            let corner_color = crate::config::text_color_alpha(0x44);
+            let corner_size = 9.0;
+            let corner_radius = 5.0;
+            let corner = |top: bool, left: bool| {
+                let mut c = div()
+                    .absolute()
+                    .w(px(corner_size))
+                    .h(px(corner_size))
+                    .border_color(corner_color);
+                if top {
+                    c = c.top_0().border_t_1();
+                } else {
+                    c = c.bottom_0().border_b_1();
+                }
+                if left {
+                    c = c.left_0().border_l_1();
+                } else {
+                    c = c.right_0().border_r_1();
+                }
+                c = match (top, left) {
+                    (true, true) => c.rounded_tl(px(corner_radius)),
+                    (true, false) => c.rounded_tr(px(corner_radius)),
+                    (false, true) => c.rounded_bl(px(corner_radius)),
+                    (false, false) => c.rounded_br(px(corner_radius)),
+                };
+                c
+            };
+            tray_row = tray_row
+                .child(corner(true, true))
+                .child(corner(true, false))
+                .child(corner(false, true))
+                .child(corner(false, false));
+        }
 
         for (idx, item) in s.tray_items.iter().enumerate() {
             let key_left = item.key.clone();
@@ -2344,6 +2452,7 @@ impl Render for TopBar {
                 14.0,
                 cx,
             )
+            .gap(px(2.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, cx| {
@@ -2394,6 +2503,7 @@ impl Render for TopBar {
                 14.0,
                 cx,
             )
+            .gap(px(2.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| {
@@ -2410,6 +2520,7 @@ impl Render for TopBar {
                 14.0,
                 cx,
             )
+            .gap(px(1.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| {
@@ -2436,7 +2547,7 @@ impl Render for TopBar {
                 cx,
             )
             .text_color(crate::config::battery_color())
-            .gap(px(10.))
+            .gap(px(4.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| {
@@ -2665,14 +2776,36 @@ impl Render for TopBar {
         elements.insert("language", lang.into_any_element());
         elements.insert("network", network.into_any_element());
         elements.insert("tray", tray_row.into_any_element());
-        let quickfiles = self.module_pill("quickfiles", Some(("icons/quickfiles.svg", crate::config::quickfiles_rgb())), "", 14., cx)
+        let quickfiles_pill = self.module_pill("quickfiles", Some(("icons/quickfiles.svg", crate::config::quickfiles_rgb())), "", 14., cx)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event, window, cx| {
                 this.toggle_quickfiles(event, false, window, cx);
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, event, window, cx| {
                 this.toggle_quickfiles(event, true, window, cx);
             }));
-        elements.insert("quickfiles", quickfiles.into_any_element());
+        let quickfiles: gpui::AnyElement = if self.quickfiles_shake_gen > 0 {
+            quickfiles_pill
+                .with_animation(
+                    ("quickfiles-shake", self.quickfiles_shake_gen),
+                    Animation::new(Duration::from_millis(800)),
+                    |el, delta| {
+                        let shake_t = (delta * 800.0 / 520.0).min(1.0);
+                        let offset =
+                            (shake_t * 4.0 * std::f32::consts::TAU).sin() * (1.0 - shake_t) * 5.0;
+                        let wave = (delta * 2.0 * std::f32::consts::TAU).sin().abs();
+                        let alpha = (0.18 + wave * 0.42).clamp(0.0, 1.0);
+                        let bg = crate::config::color_alpha(
+                            crate::config::ColorKey::Quickfiles,
+                            (alpha * 255.0).round() as u8,
+                        );
+                        el.left(px(offset)).bg(bg)
+                    },
+                )
+                .into_any_element()
+        } else {
+            quickfiles_pill.into_any_element()
+        };
+        elements.insert("quickfiles", quickfiles);
         elements.insert("updates", updates.into_any_element());
         elements.insert("audio", audio.into_any_element());
         elements.insert("bluetooth", bluetooth.into_any_element());
@@ -2696,21 +2829,22 @@ impl Render for TopBar {
         elements.insert("theme", theme_pill.into_any_element());
         elements.insert("exit", exit.into_any_element());
 
-        let mut left_row = div().flex().flex_row().items_center().gap(px(2.));
+        let element_padding = self.config.element_padding.max(0.0);
+        let mut left_row = div().flex().flex_row().items_center().gap(px(element_padding));
         for name in &self.config.layout.left {
             if let Some(el) = elements.remove(name.as_str()) {
                 left_row = left_row.child(el);
             }
         }
 
-        let mut center_row = div().flex().flex_row().items_center().gap(px(2.));
+        let mut center_row = div().flex().flex_row().items_center().gap(px(element_padding));
         for name in &self.config.layout.center {
             if let Some(el) = elements.remove(name.as_str()) {
                 center_row = center_row.child(el);
             }
         }
 
-        let mut right_row = div().flex().flex_row().items_center().gap(px(2.));
+        let mut right_row = div().flex().flex_row().items_center().gap(px(element_padding));
         for name in &self.config.layout.right {
             if let Some(el) = elements.remove(name.as_str()) {
                 right_row = right_row.child(el);
@@ -3189,6 +3323,6 @@ mod tests {
         }
         assert_eq!(PopupKind::from_id("nonexistent"), None);
     }
+
+
 }
-
-

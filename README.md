@@ -27,6 +27,20 @@ cargo run
 - `config.rs` - Configuration management
 - `vendor/` - Patched GPUI crates for compatibility with the stable Rust toolchain
 
+## Configuration
+
+Set `show_tray_outline = false` in `~/.config/tybar/config.toml` to hide the
+corner outline around the system tray group (also toggleable in the theme widget).
+
+## Spacing
+
+Set `element_padding` in `~/.config/tybar/config.toml` to change the gap between
+topbar elements (default `2.0`).
+
+```toml
+element_padding = 4.0
+```
+
 ## Quickfiles
 
 Add `"quickfiles"` to `layout.right` in `~/.config/tybar/config.toml` and restart Tybar.

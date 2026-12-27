@@ -88,6 +88,8 @@ pub fn theme_widget_height() -> f32 {
         + THEME_GAP
         + THEME_SWATCH_ROW_HEIGHT
         + THEME_GAP
+        + THEME_TOGGLE_ROW_HEIGHT
+        + THEME_GAP
         + THEME_TOGGLE_ROW_HEIGHT)
         .round()
 }
@@ -565,6 +567,56 @@ impl Render for ThemeWindow {
                 )
         };
 
+        let tray_outline_row = {
+            let enabled = config::tray_outline_enabled();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(px(THEME_TOGGLE_ROW_HEIGHT))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(crate::config::text_color_alpha(0x99))
+                        .child("Tray outline"),
+                )
+                .child(
+                    div()
+                        .id("theme-tray-outline-toggle")
+                        .relative()
+                        .w(px(34.0))
+                        .h(px(18.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if enabled {
+                            config::switch_color()
+                        } else {
+                            config::text_color_alpha(0x1f)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev: &MouseDownEvent, _w, cx| {
+                                this.popup.ignore_swipe();
+                                config::set_tray_outline_enabled(!config::tray_outline_enabled());
+                                let _ = config::save_colors_to_config();
+                                cx.refresh_windows();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(2.0))
+                                .left(px(if enabled { 18.0 } else { 2.0 }))
+                                .size(px(14.0))
+                                .rounded_full()
+                                .bg(config::text_color()),
+                        ),
+                )
+        };
+
         let panel = div()
             .id("theme-panel-body")
             .w_full()
@@ -620,6 +672,7 @@ impl Render for ThemeWindow {
                     .child(self.render_hsv_slider(HsvChannel::Val, "V", v, val_stops, cx)),
             )
             .child(swatch_row)
+            .child(tray_outline_row)
             .child(speed_row);
 
         let panel = self.popup.corners.apply_bottom_rounding(panel);

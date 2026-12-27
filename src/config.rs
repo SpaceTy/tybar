@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 use directories::ProjectDirs;
 use anyhow::Result;
@@ -403,6 +403,17 @@ pub fn set_color(key: ColorKey, rgba: u32) {
     }
 }
 
+/// Whether the topbar system tray group shows its corner-only outline.
+static TRAY_OUTLINE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn tray_outline_enabled() -> bool {
+    TRAY_OUTLINE_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_tray_outline_enabled(enabled: bool) {
+    TRAY_OUTLINE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 /// Accent hue rotation speed in degrees per second (0.0 = disabled).
 static ROTATE_ACCENT_HUE_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
 
@@ -470,6 +481,7 @@ pub fn save_colors_to_config() -> Result<()> {
     cfg.accent_color = format_hex_rgb(c.accent);
     cfg.secondary_accent_color = format_hex_rgb(c.secondary_accent);
     cfg.rotate_accent_hue_speed = rotate_accent_hue_speed();
+    cfg.show_tray_outline = tray_outline_enabled();
     cfg.colors = ColorsConfig {
         switch: Some(format_hex_rgb(c.switch)),
         slider: Some(format_hex_rgb(c.slider)),
@@ -805,6 +817,8 @@ pub struct Config {
     pub world_clock_tz: String,
     pub timer_notification_message: String,
     pub timer_sound: String,
+    pub element_padding: f32,
+    pub show_tray_outline: bool,
     pub layout: LayoutConfig,
 }
 
@@ -828,6 +842,8 @@ impl Default for Config {
             world_clock_tz: "America/New_York".to_string(),
             timer_notification_message: "Your quick timer is up.".to_string(),
             timer_sound: "/usr/share/sounds/freedesktop/stereo/complete.oga".to_string(),
+            element_padding: 2.0,
+            show_tray_outline: true,
             layout: LayoutConfig::default(),
         }
     }

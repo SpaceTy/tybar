@@ -496,6 +496,7 @@ fn main() {
         &config.colors,
         config.rotate_accent_hue_speed,
     );
+    crate::config::set_tray_outline_enabled(config.show_tray_outline);
     println!(
         "[SPEED] Config::load() took: {:.2?}",
         config_start.elapsed()

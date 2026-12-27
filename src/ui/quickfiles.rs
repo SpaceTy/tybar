@@ -1,10 +1,11 @@
 use super::popup::{
     build_popup_window_options, right_aligned_placement, PopupCorners, PopupHorizontal,
-    PopupLifecycle, PopupWindowSpec,
+    PopupLifecycle, PopupWindowSpec, ProgressAnimator, ResizeAnimator,
 };
 use crate::config::QuickfilesConfig;
 use gpui::{prelude::*, *};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -17,8 +18,16 @@ const PLACE_GAP: f32 = 4.;
 const RECENT_ROW: f32 = 42.;
 const GROUP_HEADER: f32 = 22.;
 const ROWS: usize = 6;
+const ROW_PAD_X: f32 = 6.;
+const ENTRY_GAP: f32 = 5.;
+const ENTRY_ICON_WIDTH: f32 = 18.;
+const PLACE_ICON_GAP: f32 = 6.;
 const FONT: f32 = 13.;
 const SUB_FONT: f32 = 11.;
+const NEW_DOWNLOAD_HIGHLIGHT_DURATION: Duration = Duration::from_secs(4);
+const SELECTION_ANIM_DURATION: Duration = Duration::from_millis(260);
+const NEW_STAR_WIDTH: f32 = 16.;
+const UNDERLINE_HEIGHT: f32 = 2.;
 
 fn relative_time(date: SystemTime, now: SystemTime) -> String {
     let secs = now.duration_since(date).map(|d| d.as_secs()).unwrap_or(0);
@@ -143,6 +152,25 @@ fn expand(path: &Path) -> PathBuf {
         _ => path.to_owned(),
     }
 }
+pub fn downloads_directory(config: &QuickfilesConfig) -> PathBuf {
+    expand(&config.downloads)
+}
+pub fn snapshot_downloads(dir: &Path) -> std::io::Result<HashSet<PathBuf>> {
+    let mut files = HashSet::new();
+    for item in std::fs::read_dir(dir)?.flatten() {
+        let path = item.path();
+        let name = label(&path);
+        if name.starts_with('.')
+            || name.ends_with(".part")
+            || name.ends_with(".crdownload")
+            || !item.file_type().map(|t| t.is_file()).unwrap_or(false)
+        {
+            continue;
+        }
+        files.insert(path);
+    }
+    Ok(files)
+}
 fn label(p: &Path) -> String {
     p.file_name()
         .unwrap_or(p.as_os_str())
@@ -217,7 +245,11 @@ struct DraggedFile {
 impl Render for DraggedFile {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let icon_el = if let Some(path) = self.icon_path.clone() {
-            img(path).w(px(16.)).h(px(16.)).flex_none().into_any_element()
+            img(path)
+                .w(px(16.))
+                .h(px(16.))
+                .flex_none()
+                .into_any_element()
         } else {
             div().child(self.icon).into_any_element()
         };
@@ -308,7 +340,7 @@ pub struct Listing {
 }
 impl Listing {
     pub fn initial(config: QuickfilesConfig, browse: bool) -> Self {
-        let query = directory(&expand(&config.downloads));
+        let query = directory(&downloads_directory(&config));
         let places = config
             .places
             .into_iter()
@@ -342,12 +374,7 @@ impl Listing {
         self.message = match result {
             Ok(rows) => {
                 self.entries = rows;
-                if self.browse {
-                    ""
-                } else {
-                    "No downloads"
-                }
-                .into()
+                if self.browse { "" } else { "No downloads" }.into()
             }
             Err(e) => {
                 self.entries.clear();
@@ -379,7 +406,12 @@ impl Listing {
                 ROW * self.places.len() as f32
                     + PLACE_GAP * self.places.len().saturating_sub(1) as f32
             };
-            let content_h = places_h.max(ROW * ROWS as f32);
+            let rows = if self.entries.is_empty() {
+                1
+            } else {
+                self.entries.len().min(ROWS)
+            };
+            let content_h = places_h.max(ROW * rows as f32);
             PAD * 2. + HEADER + GAP + content_h
         } else {
             let rows = self.entries.len().max(1);
@@ -392,11 +424,7 @@ impl Listing {
             PAD * 2. + row_h * rows as f32 + GROUP_HEADER * groups as f32
         }
     }
-    pub fn portal_options(
-        &mut self,
-        distance: f32,
-        cx: &App,
-    ) -> (WindowOptions, PopupCorners) {
+    pub fn portal_options(&mut self, distance: f32, cx: &App) -> (WindowOptions, PopupCorners) {
         self.sidebar = if self.browse && !self.places.is_empty() {
             110.
         } else {
@@ -421,12 +449,7 @@ impl Listing {
             corners,
         )
     }
-    pub fn options(
-        &mut self,
-        distance: f32,
-        window: &Window,
-        cx: &App,
-    ) -> (WindowOptions, PopupCorners) {
+    fn layout_width(&mut self, window: &Window) -> f32 {
         let measure =
             |s: &str| crate::measure_text_width(s, FONT, FontWeight::NORMAL, window).ceil();
         let measure_sub =
@@ -434,7 +457,15 @@ impl Listing {
         self.sidebar = if self.browse && !self.places.is_empty() {
             self.places
                 .iter()
-                .map(|(s, _, icon)| measure(s) + if icon.is_some() { 22. } else { 0. } + 18.)
+                .map(|(s, _, icon)| {
+                    measure(s)
+                        + if icon.is_some() {
+                            16. + PLACE_ICON_GAP
+                        } else {
+                            0.
+                        }
+                        + 2. * ROW_PAD_X
+                })
                 .fold(0., f32::max)
                 .min(150.)
         } else {
@@ -446,8 +477,7 @@ impl Listing {
             measure(&self.message) + 2. * PAD + 16.
         };
         let now = SystemTime::now();
-        let width = self
-            .entries
+        self.entries
             .iter()
             .take(ROWS)
             .map(|e| {
@@ -457,16 +487,33 @@ impl Listing {
                 } else {
                     name_w.max(measure_sub(&relative_time(e.date, now)))
                 };
-                // icon (18) + gap (8) + row horizontal padding (16) + panel padding (2 * PAD)
                 let sidebar_w = if self.sidebar > 0. {
                     self.sidebar + GAP
                 } else {
                     0.
                 };
-                text_w + sidebar_w + 18. + 8. + 16. + 2. * PAD
+                text_w
+                    + sidebar_w
+                    + ENTRY_ICON_WIDTH
+                    + ENTRY_GAP
+                    + if self.browse {
+                        0.
+                    } else {
+                        ENTRY_GAP + NEW_STAR_WIDTH
+                    }
+                    + 2. * ROW_PAD_X
+                    + 2. * PAD
             })
             .fold(min_width, f32::max)
-            .min(420.);
+            .min(420.)
+    }
+    pub fn options(
+        &mut self,
+        distance: f32,
+        window: &Window,
+        cx: &App,
+    ) -> (WindowOptions, PopupCorners) {
+        let width = self.layout_width(window);
         let (margin, corners) = right_aligned_placement(distance, width);
         (
             build_popup_window_options(
@@ -499,6 +546,12 @@ pub struct Quickfiles {
     scroll: ScrollHandle,
     cursor_visible: bool,
     last_typed: Instant,
+    new_downloads: HashSet<PathBuf>,
+    highlight_until: Option<Instant>,
+    selection_from: Option<usize>,
+    selection_anim: ProgressAnimator,
+    cached_target_size: Option<(f32, f32)>,
+    resize_anim: ResizeAnimator,
     pick_tx: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
 }
 impl Drop for Quickfiles {
@@ -512,12 +565,18 @@ impl Quickfiles {
     pub fn new(
         list: Listing,
         corners: PopupCorners,
+        new_downloads: HashSet<PathBuf>,
         pick_tx: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let highlight_until = if !list.browse && !new_downloads.is_empty() {
+            Some(Instant::now() + NEW_DOWNLOAD_HIGHLIGHT_DURATION)
+        } else {
+            None
+        };
         let this = Self {
             browse: list.browse,
             list,
@@ -530,6 +589,12 @@ impl Quickfiles {
             scroll: ScrollHandle::new(),
             cursor_visible: true,
             last_typed: Instant::now(),
+            new_downloads,
+            highlight_until,
+            selection_from: None,
+            selection_anim: ProgressAnimator::new(1.0),
+            cached_target_size: None,
+            resize_anim: ResizeAnimator::default(),
             pick_tx,
         };
         if this.browse {
@@ -566,8 +631,23 @@ impl Quickfiles {
     pub fn start_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.popup.start_close(w, cx);
     }
+    fn reset_selection_animation(&mut self) {
+        self.selection_from = None;
+        self.selection_anim = ProgressAnimator::new(1.0);
+    }
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index == self.selected {
+            return;
+        }
+        self.selection_from = Some(self.selected);
+        self.selected = index;
+        self.selection_anim = ProgressAnimator::new(0.0);
+        self.selection_anim
+            .animate_to(1.0, SELECTION_ANIM_DURATION, true, window, cx);
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.selected = 0;
+        self.reset_selection_animation();
         self.last_typed = Instant::now();
         self.cursor_visible = true;
         self.scroll = ScrollHandle::new();
@@ -581,6 +661,7 @@ impl Quickfiles {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.list.set(result);
+                s.cached_target_size = None;
                 cx.notify()
             });
         }));
@@ -635,9 +716,11 @@ impl Quickfiles {
             "delete" if !k.modifiers.control => {
                 if self.selected < self.list.entries.len() {
                     let entry = self.list.entries.remove(self.selected);
+                    self.cached_target_size = None;
                     if self.selected >= self.list.entries.len() && self.selected > 0 {
                         self.selected -= 1;
                     }
+                    self.reset_selection_animation();
                     let path = entry.path;
                     cx.background_executor()
                         .spawn(async move {
@@ -670,24 +753,25 @@ impl Quickfiles {
             }
             "up" | "down" => {
                 let max = self.list.entries.len().saturating_sub(1);
-                self.selected = if k.key == "up" {
+                let next = if k.key == "up" {
                     self.selected.saturating_sub(1)
                 } else {
                     (self.selected + 1).min(max)
                 };
+                self.select(next, w, cx);
                 self.scroll.scroll_to_item(self.selected);
                 cx.notify();
                 return;
             }
             "k" if k.modifiers.control => {
-                self.selected = self.selected.saturating_sub(1);
+                self.select(self.selected.saturating_sub(1), w, cx);
                 self.scroll.scroll_to_item(self.selected);
                 cx.notify();
                 return;
             }
             "j" if k.modifiers.control => {
                 let max = self.list.entries.len().saturating_sub(1);
-                self.selected = (self.selected + 1).min(max);
+                self.select((self.selected + 1).min(max), w, cx);
                 self.scroll.scroll_to_item(self.selected);
                 cx.notify();
                 return;
@@ -721,17 +805,65 @@ impl Quickfiles {
 }
 fn row() -> Div {
     div()
+        .relative()
         .flex()
         .items_center()
         .h(px(ROW))
         .flex_none()
-        .px(px(8.))
+        .px(px(ROW_PAD_X))
         .rounded_md()
+        .overflow_hidden()
         .cursor_pointer()
         .hover(|d| d.bg(rgb(0x303039)))
 }
+fn selection_underline_fraction(
+    index: usize,
+    selected: usize,
+    from: Option<usize>,
+    progress: f32,
+) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    if index == selected {
+        if from.is_some() {
+            progress
+        } else {
+            1.0
+        }
+    } else if Some(index) == from {
+        if progress <= 0.5 {
+            1.0
+        } else {
+            (1.0 - (progress - 0.5) * 2.0).clamp(0.0, 1.0)
+        }
+    } else {
+        0.0
+    }
+}
 impl Render for Quickfiles {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.popup.is_closing() {
+            let extra_width = self.popup.corners.extra_width();
+            let (target_w, target_h) = match self.cached_target_size {
+                Some(size) => size,
+                None => {
+                    let size = (
+                        self.list.layout_width(window) + extra_width,
+                        self.list.height(),
+                    );
+                    self.cached_target_size = Some(size);
+                    size
+                }
+            };
+            self.resize_anim.tick(target_w, target_h, window, cx);
+        }
+        if self.selection_anim.is_animating() {
+            self.selection_anim.tick(window, cx);
+            if !self.selection_anim.is_animating() {
+                self.selection_from = None;
+            }
+        }
+        let selection_progress = self.selection_anim.value();
+        let selection_from = self.selection_from;
         let l = &self.list;
         let mut places = div()
             .id("places")
@@ -747,7 +879,7 @@ impl Render for Quickfiles {
             places = places.child(
                 row()
                     .id(i)
-                    .gap(px(6.))
+                    .gap(px(PLACE_ICON_GAP))
                     .border(px(0.5))
                     .border_color(if active {
                         crate::config::accent_color()
@@ -790,6 +922,9 @@ impl Render for Quickfiles {
             files = files.child(div().p_2().child(l.message.clone()))
         }
         let now = SystemTime::now();
+        let highlight_active = self
+            .highlight_until
+            .is_some_and(|until| Instant::now() < until);
         let mut last_group: Option<DateRange> = None;
         for (i, e) in l.entries.iter().enumerate() {
             if !self.browse {
@@ -813,10 +948,14 @@ impl Render for Quickfiles {
             let (icon, icon_color) = file_icon(&e.path, e.folder);
             let icon_path = resolve_file_icon(&e.path, e.folder);
             let icon_el = if let Some(path) = icon_path.clone() {
-                img(path).w(px(16.)).h(px(16.)).flex_none().into_any_element()
+                img(path)
+                    .w(px(16.))
+                    .h(px(16.))
+                    .flex_none()
+                    .into_any_element()
             } else {
                 div()
-                    .w(px(18.))
+                    .w(px(ENTRY_ICON_WIDTH))
                     .flex()
                     .justify_center()
                     .flex_none()
@@ -847,35 +986,68 @@ impl Render for Quickfiles {
                 icon,
                 icon_path,
             };
-            files = files.child(
-                row()
-                    .id(("entry", i))
-                    .when(!self.browse, |d| d.h(px(RECENT_ROW)))
-                    .gap(px(8.))
-                    .when(i == self.selected, |d| d.bg(rgb(0x202735)))
-                    .child(icon_el)
-                    .child(text)
-                    .on_click(
-                        cx.listener(move |s, event: &ClickEvent, w, cx| {
-                            s.choose(i, false, event.modifiers().control, w, cx)
-                        }),
+            let is_new_download =
+                highlight_active && !self.browse && self.new_downloads.contains(&e.path);
+            let underline =
+                selection_underline_fraction(i, self.selected, selection_from, selection_progress);
+            let new_star: Option<gpui::AnyElement> = is_new_download.then(|| {
+                div()
+                    .flex_none()
+                    .w(px(NEW_STAR_WIDTH))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(12.))
+                    .text_color(crate::config::highlight_color())
+                    .child(div().relative().child("✦").with_animation(
+                        ("new-download-star", i),
+                        Animation::new(NEW_DOWNLOAD_HIGHLIGHT_DURATION),
+                        |el, delta| {
+                            let phase = (delta * 6.0).fract();
+                            let lift = (phase * std::f32::consts::PI).sin() * 5.0;
+                            let fade = ((1.0 - delta) / 0.15).clamp(0.0, 1.0);
+                            el.top(px(-lift)).opacity(fade)
+                        },
+                    ))
+                    .into_any_element()
+            });
+            let entry = row()
+                .id(("entry", i))
+                .when(!self.browse, |d| d.h(px(RECENT_ROW)))
+                .gap(px(ENTRY_GAP))
+                .child(icon_el)
+                .child(text)
+                .when_some(new_star, |d, star| d.child(star))
+                .when(underline > 0.001, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .bottom(px(0.))
+                            .h(px(UNDERLINE_HEIGHT))
+                            .w(relative(underline))
+                            .rounded_full()
+                            .bg(crate::config::accent_color()),
                     )
-                    .on_drag(drag_file, |drag, _, _, cx| {
-                        cx.new(|_| DraggedFile {
-                            path: drag.path.clone(),
-                            folder: drag.folder,
-                            name: drag.name.clone(),
-                            icon: drag.icon,
-                            icon_path: drag.icon_path.clone(),
-                        })
+                })
+                .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                    s.choose(i, false, event.modifiers().control, w, cx)
+                }))
+                .on_drag(drag_file, |drag, _, _, cx| {
+                    cx.new(|_| DraggedFile {
+                        path: drag.path.clone(),
+                        folder: drag.folder,
+                        name: drag.name.clone(),
+                        icon: drag.icon,
+                        icon_path: drag.icon_path.clone(),
                     })
-                    .external_drag_payload(|drag: &DraggedFile, _, _| {
-                        Some(ExternalDragPayload::Files(FileDragPaths::new([(
-                            drag.path.clone(),
-                            drag.folder,
-                        )])))
-                    }),
-            );
+                })
+                .external_drag_payload(|drag: &DraggedFile, _, _| {
+                    Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                        drag.path.clone(),
+                        drag.folder,
+                    )])))
+                });
+            files = files.child(entry);
         }
         let header = div()
             .id("path-bar")
@@ -941,13 +1113,20 @@ impl Render for Quickfiles {
                     .when(l.sidebar > 0., |d| d.child(places))
                     .child(files),
             );
-        self.popup.wrap_panel("quickfiles-widget", l.height(), body)
+        self.popup.wrap_panel(
+            "quickfiles-widget",
+            window.viewport_size().height.as_f32(),
+            body,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{directory, file_icon, label, relative_time, scan, DateRange};
+    use super::{
+        directory, file_icon, label, relative_time, scan, selection_underline_fraction,
+        snapshot_downloads, DateRange,
+    };
     use std::path::Path;
     use std::time::{Duration, SystemTime};
     #[test]
@@ -973,6 +1152,36 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert!(recent[0].date >= recent[1].date);
         assert_eq!(scan(&format!("{query}."), true).unwrap().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn selection_underline_expands_before_old_line_shrinks() {
+        let none = None;
+        assert_eq!(selection_underline_fraction(0, 0, none, 1.0), 1.0);
+        assert_eq!(selection_underline_fraction(1, 0, none, 1.0), 0.0);
+        let moving = Some(0);
+        assert_eq!(selection_underline_fraction(1, 1, moving, 0.0), 0.0);
+        assert_eq!(selection_underline_fraction(0, 1, moving, 0.25), 1.0);
+        assert_eq!(selection_underline_fraction(1, 1, moving, 0.5), 0.5);
+        assert_eq!(selection_underline_fraction(0, 1, moving, 0.5), 1.0);
+        assert_eq!(selection_underline_fraction(1, 1, moving, 0.75), 0.75);
+        assert_eq!(selection_underline_fraction(0, 1, moving, 0.75), 0.5);
+        assert_eq!(selection_underline_fraction(1, 1, moving, 1.0), 1.0);
+        assert_eq!(selection_underline_fraction(0, 1, moving, 1.0), 0.0);
+    }
+
+    #[test]
+    fn download_snapshot_ignores_partial_and_hidden_files() {
+        let dir =
+            std::env::temp_dir().join(format!("tybar-download-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["ready.zip", ".hidden", "partial.part", "browser.crdownload"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        let snapshot = snapshot_downloads(&dir).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert!(snapshot.contains(&dir.join("ready.zip")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1003,9 +1212,15 @@ mod tests {
         assert_eq!(file_icon(Path::new("doc.pdf"), false).0, "📕");
         assert_eq!(file_icon(Path::new("main.rs"), false).0, "💻");
         assert_eq!(file_icon(Path::new("unknown.xyz"), false).0, "📄");
-        assert_eq!(relative_time(now - Duration::from_secs(10), now), "just now");
+        assert_eq!(
+            relative_time(now - Duration::from_secs(10), now),
+            "just now"
+        );
         assert_eq!(relative_time(now - Duration::from_secs(300), now), "5m ago");
-        assert_eq!(relative_time(now - Duration::from_secs(7200), now), "2h ago");
+        assert_eq!(
+            relative_time(now - Duration::from_secs(7200), now),
+            "2h ago"
+        );
         assert_eq!(
             relative_time(now - Duration::from_secs(3 * 86_400), now),
             "3d ago"
