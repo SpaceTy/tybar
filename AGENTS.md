@@ -44,6 +44,10 @@ Use the appropriate outline style instead of filled brighter panels:
 
 ## Theme colors (single source of truth)
 
+Use vivid colors for icons and controls. Keep labels, numbers, and other text muted and low-saturation, with enough contrast to read easily. Use separate theme roles when an icon and its text need different colors.
+
+Explicitly configure every UI color in Tybar’s user config. Set `background_color`, `accent_color`, and `secondary_accent_color` at the top level and every `ColorsConfig` field under `[colors]`, even when multiple roles share a value. Include new roles when updating the theme.
+
 **Every visible color in the UI must be configurable** through [config.rs](src/config.rs) (`Config`, `ColorsConfig`, `ColorKey`, and `ThemeColors`) and editable live in the theme customization widget ([theme_window.rs](src/ui/theme_window.rs)).
 
 - Do **not** hardcode `rgb(...)` or `rgba(...)` literals for visible backgrounds, accents, switches, sliders, icons, borders, highlights, or text in widgets or `topbar.rs`.

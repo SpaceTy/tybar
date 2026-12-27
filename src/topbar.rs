@@ -2161,6 +2161,9 @@ impl Render for TopBar {
                 .relative()
                 .size(px(icon_size))
                 .flex_none();
+            let icon_color = rgb(crate::config::wifi_icon_rgb());
+            let mut dim_color = icon_color;
+            dim_color.a = 0x38 as f32 / 255.0;
             for (path, lo, hi) in bars {
                 let fill = ((sig - lo) / (hi - lo)).clamp(0.0, 1.0);
                 wifi_icon_el = wifi_icon_el
@@ -2171,7 +2174,7 @@ impl Render for TopBar {
                             .absolute()
                             .top_0()
                             .left_0()
-                            .text_color(rgba(0xcdd6f438)),
+                            .text_color(dim_color),
                     )
                     .when(fill > 0.0, |el| {
                         el.child(
@@ -2187,7 +2190,7 @@ impl Render for TopBar {
                                         .path(path)
                                         .size(px(icon_size))
                                         .flex_none()
-                                        .text_color(crate::config::wifi_text_color()),
+                                        .text_color(icon_color),
                                 ),
                         )
                     });
@@ -2199,6 +2202,7 @@ impl Render for TopBar {
         } else {
             self.module_pill("network", Some(("icons/wifi.svg", crate::config::wifi_icon_rgb())), "Disconnected", 14.0, cx)
         }
+        .text_color(crate::config::wifi_text_color())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event, window, cx| {
@@ -2244,7 +2248,7 @@ impl Render for TopBar {
                     .to_string();
                 div()
                     .text_size(px(12.))
-                    .text_color(crate::config::wifi_text_color())
+                    .text_color(crate::config::text_color())
                     .child(initial)
                     .into_any_element()
             };

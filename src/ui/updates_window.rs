@@ -801,6 +801,7 @@ impl Render for UpdatesWidget {
 
         let corner_color = crate::config::text_color_alpha(0x44);
         let corner_size = 9.0;
+        let corner_radius = 5.0;
         let status_card = div()
             .relative()
             .h(px(STATUS_CARD_HEIGHT))
@@ -818,6 +819,7 @@ impl Render for UpdatesWidget {
                     .h(px(corner_size))
                     .border_t_1()
                     .border_l_1()
+                    .rounded_tl(px(corner_radius))
                     .border_color(corner_color),
             )
             .child(
@@ -829,6 +831,7 @@ impl Render for UpdatesWidget {
                     .h(px(corner_size))
                     .border_t_1()
                     .border_r_1()
+                    .rounded_tr(px(corner_radius))
                     .border_color(corner_color),
             )
             .child(
@@ -840,6 +843,7 @@ impl Render for UpdatesWidget {
                     .h(px(corner_size))
                     .border_b_1()
                     .border_l_1()
+                    .rounded_bl(px(corner_radius))
                     .border_color(corner_color),
             )
             .child(
@@ -851,6 +855,7 @@ impl Render for UpdatesWidget {
                     .h(px(corner_size))
                     .border_b_1()
                     .border_r_1()
+                    .rounded_br(px(corner_radius))
                     .border_color(corner_color),
             )
             .child(
@@ -1136,7 +1141,7 @@ impl Render for UpdatesWidget {
                         }))
                         .w(px(UPDATES_WIDGET_WIDTH))
                         .h_full()
-                        .bg(rgb(0x000000))
+                        .bg(crate::config::background_color())
                         .px(px(PADDING_X))
                         .pt(px(PADDING_TOP))
                         .pb(px(PADDING_BOTTOM))

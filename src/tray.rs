@@ -308,6 +308,13 @@ async fn run_tray_loop(
                         if let Some(item) = fetch_tray_item(&conn, &key).await {
                             item_map.insert(key, item);
                             publish_items(&shared_items, &item_subscribers, &item_map);
+                        } else {
+                            if let Ok(mut items) = watcher_items.lock() {
+                                items.retain(|k| k != &key);
+                            }
+                            if item_map.remove(&key).is_some() {
+                                publish_items(&shared_items, &item_subscribers, &item_map);
+                            }
                         }
                     }
                 }
@@ -591,6 +598,15 @@ async fn fetch_tray_item(conn: &Connection, key: &str) -> Option<TrayItem> {
                 get_string_prop(&props, "Status"),
                 get_object_path_prop(&props, "Menu"),
             );
+            if title.is_none()
+                && id.is_none()
+                && icon_name.is_none()
+                && icon_theme_path.is_none()
+                && status.is_none()
+                && menu_path.is_none()
+            {
+                return None;
+            }
             (
                 title.unwrap_or_default(),
                 id.unwrap_or_default(),

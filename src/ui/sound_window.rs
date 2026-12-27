@@ -333,7 +333,7 @@ impl SoundWidget {
                             .text_color(if muted {
                                 crate::config::danger_color()
                             } else {
-                                crate::config::text_color()
+                                gpui::rgb(crate::config::audio_rgb())
                             }),
                     ),
             )
