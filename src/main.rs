@@ -498,6 +498,16 @@ fn main() {
         }
         return;
     }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("clipboard") | Some("toggle-clipboard")
+    ) {
+        if let Err(e) = send_ipc_command("toggle-clipboard") {
+            eprintln!("Failed to send clipboard command to tybar: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let total_start = Instant::now();
     println!("[SPEED] tybar main() started");

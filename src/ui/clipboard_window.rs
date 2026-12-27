@@ -113,6 +113,12 @@ impl Focusable for ClipboardWidget {
     }
 }
 
+pub enum ClipboardStart {
+    Prewarm(futures::channel::oneshot::Sender<()>),
+    Cold,
+    Reopen,
+}
+
 impl ClipboardWidget {
     pub fn new(
         window: &mut Window,
@@ -121,9 +127,13 @@ impl ClipboardWidget {
         widget_width: f32,
         max_height: f32,
         corners: PopupCorners,
+        start: ClipboardStart,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
+        let hidden = matches!(start, ClipboardStart::Prewarm(_));
+        if !hidden {
+            focus_handle.focus(window, cx);
+        }
         let widget_height = clipboard_widget_height(items.len(), max_height);
         let initial_img = items.first().and_then(image_preview_path);
         let preview_target = if initial_img.is_some() { 1.0 } else { 0.0 };
@@ -145,9 +155,18 @@ impl ClipboardWidget {
             prev_image_path: None,
             last_image_path: initial_img,
             last_selected_idx: 0,
-            popup: PopupLifecycle::new(window, corners),
+            popup: PopupLifecycle::new(window, corners).retained(hidden),
             _subscriptions: Vec::new(),
         };
+
+        match start {
+            ClipboardStart::Prewarm(ready) => {
+                PopupLifecycle::prewarm(window, ready);
+                return this;
+            }
+            ClipboardStart::Cold => this.popup.prepare_open(window, cx, |w| &mut w.popup),
+            ClipboardStart::Reopen => {}
+        }
 
         this._subscriptions
             .push(PopupLifecycle::observe_activation(window, cx, |w| {
@@ -157,8 +176,27 @@ impl ClipboardWidget {
         this
     }
 
+    pub fn is_hidden(&self) -> bool {
+        self.popup.is_hidden()
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.popup.is_closing()
+    }
+
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.popup.start_close(window, cx);
+    }
+
+    pub fn set_items(&mut self, items: Vec<ClipboardEntry>, cx: &mut Context<Self>) {
+        if !self.query.is_empty() || self.popup.is_closing() {
+            return;
+        }
+        self.items = items;
+        if self.selected_idx >= self.items.len() {
+            self.selected_idx = self.items.len().saturating_sub(1);
+        }
+        cx.notify();
     }
 
     fn sync_size(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {

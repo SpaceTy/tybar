@@ -1,6 +1,6 @@
 use crate::ui::clipboard_window::{
-    clipboard_widget_height, ClipboardWidget, CLIPBOARD_DIVIDER_HEIGHT, CLIPBOARD_PREVIEW_WIDTH,
-    CLIPBOARD_WIDTH,
+    clipboard_widget_height, ClipboardStart, ClipboardWidget, CLIPBOARD_DIVIDER_HEIGHT,
+    CLIPBOARD_PREVIEW_WIDTH, CLIPBOARD_WIDTH,
 };
 use crate::ui::quickfiles::{Quickfiles, Listing};
 use std::collections::{HashMap, HashSet};
@@ -187,6 +187,8 @@ pub struct TopBar {
     sound_window: Option<WindowHandle<SoundWidget>>,
     quickfiles_window: Option<WindowHandle<Quickfiles>>,
     clipboard_window: Option<WindowHandle<ClipboardWidget>>,
+    clipboard_pending_toggle: Option<bool>,
+    clipboard_items: Vec<crate::clipboard::ClipboardEntry>,
     new_downloads: Arc<Mutex<HashSet<PathBuf>>>,
     quickfiles_shake_gen: u64,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
@@ -251,6 +253,8 @@ impl TopBar {
             sound_window: None,
             quickfiles_window: None,
             clipboard_window: None,
+            clipboard_pending_toggle: None,
+            clipboard_items: Vec::new(),
             new_downloads: Arc::new(Mutex::new(HashSet::new())),
             quickfiles_shake_gen: 0,
             updates_window: None,
@@ -271,6 +275,25 @@ impl TopBar {
             launcher_click_armed: false,
             config,
         };
+
+        // Populate and prewarm the clipboard window before the first hotkey press.
+        cx.spawn(async move |this, cx| {
+            let items = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::clipboard::query_clipboard("", crate::clipboard::DEFAULT_CLIPBOARD_LIMIT)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.clipboard_items.is_empty() {
+                    this.clipboard_items = items;
+                }
+                if this.clipboard_window.is_none() && this.clipboard_pending_toggle.is_none() {
+                    this.create_clipboard(true, 24.0, cx);
+                }
+            });
+        })
+        .detach();
 
         // Populate the first launcher frame before the first hotkey press.
         let initial_apps = cx.background_executor().spawn(async {
@@ -563,6 +586,8 @@ impl TopBar {
                         .update(cx, |this, cx| {
                             if cmd == "toggle-launcher" || cmd == "launcher" {
                                 this.toggle_launcher_widget(cx);
+                            } else if cmd == "toggle-clipboard" || cmd == "clipboard" {
+                                this.toggle_clipboard_widget_at(None, cx);
                             }
                         })
                         .is_ok();
@@ -1052,10 +1077,14 @@ impl TopBar {
             }
             PopupKind::Clipboard => {
                 if let Some(h) = &self.clipboard_window {
-                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
-                        return true;
-                    }
-                    self.clipboard_window = None;
+                    return h
+                        .update(cx, |w, _, cx| {
+                            if w.is_open() {
+                                cx.notify();
+                            }
+                            w.is_open()
+                        })
+                        .unwrap_or(false);
                 }
             }
             PopupKind::Updates => {
@@ -1148,7 +1177,7 @@ impl TopBar {
                 }
             }
             PopupKind::Clipboard => {
-                if let Some(h) = self.clipboard_window.take() {
+                if let Some(h) = self.clipboard_window {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
@@ -1783,69 +1812,168 @@ impl TopBar {
         }).detach();
     }
 
-    fn toggle_clipboard_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if let Some(handle) = self.clipboard_window.take() {
-            if handle
-                .update(cx, |widget, window, cx| {
-                    widget.start_close(window, cx);
-                })
-                .is_ok()
-            {
-                return;
-            }
-        }
-
-        let pos = self.record_position("clipboard", event, cx);
+    fn create_clipboard(
+        &mut self,
+        hidden: bool,
+        right_distance: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_items = self.clipboard_items.clone();
         let display_h = cx
             .primary_display()
             .or_else(|| cx.displays().into_iter().next())
             .map(|d| f32::from(d.bounds().size.height))
             .unwrap_or(1080.0);
         let max_height = (display_h - 64.0).max(200.0);
-        let (right_margin, corners) =
-            right_aligned_placement(pos.right_distance, CLIPBOARD_WIDTH);
-        cx.spawn(async move |this, cx| {
-            let items = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::clipboard::query_clipboard("", crate::clipboard::DEFAULT_CLIPBOARD_LIMIT)
-                })
-                .await;
-            let open_task = this.update(cx, |this, cx| {
-                if this.clipboard_window.is_some() {
-                    return None;
-                }
-                let widget_height = clipboard_widget_height(items.len(), max_height);
-                let spec = PopupWindowSpec {
-                    namespace: "tybar-clipboard",
-                    app_id: "tybar-clipboard",
-                    content_width: CLIPBOARD_WIDTH
-                        + CLIPBOARD_PREVIEW_WIDTH
-                        + CLIPBOARD_DIVIDER_HEIGHT,
-                    height: widget_height,
+        let (right_margin, corners) = right_aligned_placement(right_distance, CLIPBOARD_WIDTH);
+        let widget_height = clipboard_widget_height(initial_items.len(), max_height);
+        let spec = PopupWindowSpec {
+            namespace: "tybar-clipboard",
+            app_id: "tybar-clipboard",
+            content_width: CLIPBOARD_WIDTH + CLIPBOARD_PREVIEW_WIDTH + CLIPBOARD_DIVIDER_HEIGHT,
+            height: widget_height,
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: right_margin,
+            },
+            layer: Layer::Top,
+            is_resizable: false,
+        };
+        let options = build_popup_window_options(cx, spec);
+        let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+        self.clipboard_pending_toggle = Some(false);
+        let open_task = cx.open_window(options, move |window, cx| {
+            let start = if hidden {
+                ClipboardStart::Prewarm(ready_tx)
+            } else {
+                drop(ready_tx);
+                ClipboardStart::Cold
+            };
+            cx.new(move |cx| {
+                ClipboardWidget::new(
+                    window,
+                    cx,
+                    initial_items,
+                    CLIPBOARD_WIDTH,
+                    max_height,
                     corners,
-                    horizontal: PopupHorizontal::Right {
-                        margin: right_margin,
-                    },
-                    layer: Layer::Top,
-                    is_resizable: false,
-                };
-                let options = build_popup_window_options(cx, spec);
-                Some(cx.open_window(options, move |window, cx| {
-                    cx.new(move |cx| {
-                        ClipboardWidget::new(window, cx, items, CLIPBOARD_WIDTH, max_height, corners)
-                    })
-                }))
-            });
-            if let Ok(Some(open_task)) = open_task {
-                if let Ok(handle) = open_task.await {
-                    let _ = this.update(cx, |this, _| {
-                        this.clipboard_window = Some(handle);
-                    });
-                }
+                    start,
+                )
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let handle = open_task.await.ok();
+            if hidden && handle.is_some() {
+                let _ = ready_rx.await;
             }
+            let _ = this.update(cx, |this, cx| {
+                this.clipboard_window = handle;
+                if this.clipboard_pending_toggle.take() == Some(true) {
+                    this.toggle_clipboard_widget_at(None, cx);
+                }
+            });
         })
         .detach();
+    }
+
+    fn toggle_clipboard_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.toggle_clipboard_widget_at(Some(event), cx);
+    }
+
+    fn toggle_clipboard_widget_at(
+        &mut self,
+        event: Option<&MouseDownEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(toggle) = &mut self.clipboard_pending_toggle {
+            *toggle = !*toggle;
+            return;
+        }
+
+        let right_distance = if let Some(ev) = event {
+            self.record_position("clipboard", ev, cx).right_distance
+        } else if let Some(bounds) = self
+            .pill_bounds
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&PopupKind::Clipboard).copied())
+        {
+            let vp_w = cx
+                .primary_display()
+                .or_else(|| cx.displays().into_iter().next())
+                .map(|d| f32::from(d.bounds().size.width))
+                .unwrap_or(1920.0);
+            (vp_w - f32::from(bounds.right())).max(0.0)
+        } else {
+            24.0
+        };
+
+        let display_h = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next())
+            .map(|d| f32::from(d.bounds().size.height))
+            .unwrap_or(1080.0);
+        let max_height = (display_h - 64.0).max(200.0);
+        let (_right_margin, corners) = right_aligned_placement(right_distance, CLIPBOARD_WIDTH);
+
+        if let Some(handle) = self.clipboard_window {
+            let items = self.clipboard_items.clone();
+            match handle.update(cx, |widget, window, cx| {
+                if widget.is_open() {
+                    widget.start_close(window, cx);
+                    return true;
+                }
+                let target_w = CLIPBOARD_WIDTH
+                    + CLIPBOARD_PREVIEW_WIDTH
+                    + CLIPBOARD_DIVIDER_HEIGHT
+                    + corners.extra_width();
+                let target_h = clipboard_widget_height(items.len(), max_height);
+                window.resize(gpui::size(px(target_w), px(target_h)));
+                window.set_layer_popup_visible(true);
+                window.replace_root(cx, |window, cx| {
+                    ClipboardWidget::new(
+                        window,
+                        cx,
+                        items,
+                        CLIPBOARD_WIDTH,
+                        max_height,
+                        corners,
+                        ClipboardStart::Reopen,
+                    )
+                });
+                false
+            }) {
+                Ok(true) => return,
+                Ok(false) => {
+                    // Refresh items asynchronously while the popup is already visible.
+                    let handle_copy = handle;
+                    cx.spawn(async move |this, cx| {
+                        let fresh = cx
+                            .background_executor()
+                            .spawn(async move {
+                                crate::clipboard::query_clipboard(
+                                    "",
+                                    crate::clipboard::DEFAULT_CLIPBOARD_LIMIT,
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.clipboard_items = fresh.clone();
+                            let _ = handle_copy.update(cx, |w, _, cx| {
+                                w.set_items(fresh, cx);
+                            });
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                Err(_) => self.clipboard_window = None,
+            }
+        }
+
+        if self.clipboard_window.is_none() {
+            self.create_clipboard(false, right_distance, cx);
+        }
     }
 
     fn toggle_updates_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {

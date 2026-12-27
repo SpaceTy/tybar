@@ -100,7 +100,49 @@ pub fn activate_clipboard_action(entry: &ClipboardEntry, action: &str, query: &s
 }
 
 /// Copy a clipboard entry via elephant (`copy` action).
+/// For non-PNG image files (e.g. JPEG), also re-encode as `image/png` via `wl-copy`
+/// because many Wayland/Electron apps refuse to paste raw `image/jpeg`.
 pub fn copy_entry(entry: &ClipboardEntry, query: &str) {
+    if entry.preview_type == "file" {
+        let path = std::path::Path::new(entry.preview.trim());
+        let is_non_png_image = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "webp" | "bmp"))
+            .unwrap_or(false);
+        if is_non_png_image && path.is_file() {
+            let path = path.to_path_buf();
+            std::thread::spawn(move || {
+                if let Ok(img) = image::open(&path) {
+                    let mut png_bytes = Vec::new();
+                    if img
+                        .write_to(
+                            &mut std::io::Cursor::new(&mut png_bytes),
+                            image::ImageFormat::Png,
+                        )
+                        .is_ok()
+                    {
+                        if let Ok(mut child) = Command::new("wl-copy")
+                            .args(["--type", "image/png"])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                use std::io::Write;
+                                let _ = stdin.write_all(&png_bytes);
+                            }
+                            let _ = child.wait();
+                            return;
+                        }
+                    }
+                }
+            });
+            return;
+        }
+    }
+
     let action = if entry.actions.iter().any(|a| a == "copy") {
         "copy"
     } else {
