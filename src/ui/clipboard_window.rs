@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -12,6 +11,7 @@ use crate::clipboard::{
 };
 use crate::config::{text_color, text_color_alpha, theme_color};
 use crate::ui::popup::{PopupCorners, PopupLifecycle, ProgressAnimator, ResizeAnimator};
+use crate::ui::{WIDGET_CLOSE_DURATION, WIDGET_OPEN_DURATION};
 
 pub const CLIPBOARD_WIDTH: f32 = 380.0;
 pub const CLIPBOARD_PREVIEW_WIDTH: f32 = 280.0;
@@ -98,7 +98,11 @@ pub struct ClipboardWidget {
     resize: ResizeAnimator,
     preview_anim: ProgressAnimator,
     preview_target: f32,
+    preview_scroll_anim: ProgressAnimator,
+    preview_scroll_dir: f32,
+    prev_image_path: Option<PathBuf>,
     last_image_path: Option<PathBuf>,
+    last_selected_idx: usize,
     popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
@@ -136,7 +140,11 @@ impl ClipboardWidget {
             resize: ResizeAnimator::default(),
             preview_anim,
             preview_target,
+            preview_scroll_anim: ProgressAnimator::new(1.0),
+            preview_scroll_dir: 1.0,
+            prev_image_path: None,
             last_image_path: initial_img,
+            last_selected_idx: 0,
             popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
@@ -158,16 +166,44 @@ impl ClipboardWidget {
             .items
             .get(self.selected_idx)
             .and_then(image_preview_path);
-        if current_img.is_some() {
-            self.last_image_path = current_img.clone();
+        if let Some(ref new_path) = current_img {
+            if self.last_image_path.as_ref() != Some(new_path) {
+                if let Some(old_path) = self.last_image_path.take() {
+                    self.prev_image_path = Some(old_path);
+                    self.preview_scroll_dir = if self.selected_idx >= self.last_selected_idx {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    self.preview_scroll_anim = ProgressAnimator::new(0.0);
+                    self.preview_scroll_anim.animate_to(
+                        1.0,
+                        WIDGET_OPEN_DURATION,
+                        true,
+                        window,
+                        cx,
+                    );
+                }
+                self.last_image_path = Some(new_path.clone());
+            }
+        }
+        self.last_selected_idx = self.selected_idx;
+        let _ = self.preview_scroll_anim.tick(window, cx);
+        if !self.preview_scroll_anim.is_animating() && self.preview_scroll_anim.value() >= 0.999 {
+            self.prev_image_path = None;
         }
         let target_progress = if current_img.is_some() { 1.0 } else { 0.0 };
         if (target_progress - self.preview_target).abs() > 0.001 {
             self.preview_target = target_progress;
+            let opening = target_progress > 0.5;
             self.preview_anim.animate_to(
                 target_progress,
-                Duration::from_millis(240),
-                target_progress > 0.5,
+                if opening {
+                    WIDGET_OPEN_DURATION
+                } else {
+                    WIDGET_CLOSE_DURATION
+                },
+                opening,
                 window,
                 cx,
             );
@@ -425,6 +461,9 @@ impl Render for ClipboardWidget {
 
         let show_preview = preview_t > 0.005 && self.last_image_path.is_some();
         let preview_w = (CLIPBOARD_PREVIEW_WIDTH * preview_t).round();
+        let scroll_t = self.preview_scroll_anim.value();
+        let scroll_dir = self.preview_scroll_dir;
+        let panel_h = self.widget_height;
 
         let panel = div()
             .id("clipboard-panel")
@@ -437,19 +476,59 @@ impl Render for ClipboardWidget {
             .overflow_hidden()
             .when(show_preview, |el| {
                 let path = self.last_image_path.clone().unwrap();
-                el.child(
-                    div()
-                        .flex_none()
-                        .w(px(preview_w))
-                        .h_full()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .child(
+                let prev_path = self.prev_image_path.clone();
+                let scrolling = prev_path.is_some() && scroll_t < 0.999;
+
+                let preview_content = div()
+                    .relative()
+                    .flex_none()
+                    .w(px(CLIPBOARD_PREVIEW_WIDTH))
+                    .h_full()
+                    .overflow_hidden()
+                    .when(scrolling, |inner| {
+                        let old_path = prev_path.clone().unwrap();
+                        inner
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(-scroll_dir * panel_h * scroll_t))
+                                    .w(px(CLIPBOARD_PREVIEW_WIDTH))
+                                    .h(px(panel_h))
+                                    .p(px(CLIPBOARD_PADDING))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(old_path)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .rounded(px(8.0)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(scroll_dir * panel_h * (1.0 - scroll_t)))
+                                    .w(px(CLIPBOARD_PREVIEW_WIDTH))
+                                    .h(px(panel_h))
+                                    .p(px(CLIPBOARD_PADDING))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(path.clone())
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .rounded(px(8.0)),
+                                    ),
+                            )
+                    })
+                    .when(!scrolling, |inner| {
+                        inner.child(
                             div()
-                                .flex_none()
-                                .w(px(CLIPBOARD_PREVIEW_WIDTH))
+                                .w_full()
                                 .h_full()
                                 .p(px(CLIPBOARD_PADDING))
                                 .flex()
@@ -461,7 +540,19 @@ impl Render for ClipboardWidget {
                                         .object_fit(ObjectFit::Contain)
                                         .rounded(px(8.0)),
                                 ),
-                        ),
+                        )
+                    });
+
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(px(preview_w))
+                        .h_full()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(preview_content),
                 )
                 .child(
                     div()
