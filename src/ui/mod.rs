@@ -1,5 +1,6 @@
 pub mod clipboard_window;
 pub mod quickfiles;
+pub mod recording_window;
 pub mod battery_window;
 pub mod device_row;
 pub mod hardware_window;

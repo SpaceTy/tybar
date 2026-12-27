@@ -191,6 +191,15 @@ fn delete_word(s: &mut String) {
     }
 }
 
+fn preserve_filename(old_query: &str, new_dir: &str) -> String {
+    if let Some(name) = old_query.rsplit('/').next() {
+        if !name.is_empty() && !old_query.ends_with('/') {
+            return format!("{new_dir}{name}");
+        }
+    }
+    new_dir.to_string()
+}
+
 fn directory(p: &Path) -> String {
     format!("{}/", p.display().to_string().trim_end_matches('/'))
 }
@@ -494,7 +503,9 @@ impl Listing {
             0.
         };
         let min_width = if self.browse {
-            (super::launcher_window::LAUNCHER_PANEL_WIDTH * 2. / 3.).ceil()
+            let base = (super::launcher_window::LAUNCHER_PANEL_WIDTH * 2. / 3.).ceil();
+            let query_w = measure(&self.query) + 2. * PAD + 28.;
+            base.max(query_w)
         } else {
             measure(&self.message) + 2. * PAD + 16.
         };
@@ -527,7 +538,7 @@ impl Listing {
                     + 2. * PAD
             })
             .fold(min_width, f32::max)
-            .min(420.)
+            .min(640.)
     }
     pub fn options(
         &mut self,
@@ -568,6 +579,8 @@ pub struct Quickfiles {
     scroll: ScrollHandle,
     cursor_visible: bool,
     last_typed: Instant,
+    cursor: usize,
+    selection_anchor: Option<usize>,
     new_downloads: HashSet<PathBuf>,
     highlight_until: Option<Instant>,
     selection_from: Option<usize>,
@@ -602,18 +615,22 @@ impl Quickfiles {
         } else {
             None
         };
+        let requires_input = pick_tx.is_some();
+        let initial_cursor = list.query.len();
         let this = Self {
             browse: list.browse,
             list,
             selected: 0,
             selected_place: 0,
             focus,
-            popup: PopupLifecycle::new(window, corners),
+            popup: PopupLifecycle::new(window, corners).with_close_on_unfocus(!requires_input),
             _activation: PopupLifecycle::observe_activation(window, cx, |w| &mut w.popup),
             read: None,
             scroll: ScrollHandle::new(),
             cursor_visible: true,
             last_typed: Instant::now(),
+            cursor: initial_cursor,
+            selection_anchor: None,
             new_downloads,
             highlight_until,
             selection_from: None,
@@ -672,6 +689,122 @@ impl Quickfiles {
         self.selection_anim
             .animate_to(1.0, SELECTION_ANIM_DURATION, true, window, cx);
     }
+    fn prev_char_boundary(s: &str, idx: usize) -> usize {
+        let idx = idx.min(s.len());
+        s[..idx].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+    }
+
+    fn next_char_boundary(s: &str, idx: usize) -> usize {
+        let idx = idx.min(s.len());
+        s[idx..]
+            .chars()
+            .next()
+            .map(|c| idx + c.len_utf8())
+            .unwrap_or(s.len())
+    }
+
+    fn prev_word_boundary(s: &str, idx: usize) -> usize {
+        let mut i = idx.min(s.len());
+        let is_sep = |c: char| c.is_whitespace() || c == '/' || c == '-' || c == '_' || c == '.';
+        while i > 0 {
+            let p = Self::prev_char_boundary(s, i);
+            let ch = s[p..i].chars().next().unwrap_or(' ');
+            if !is_sep(ch) {
+                break;
+            }
+            i = p;
+        }
+        while i > 0 {
+            let p = Self::prev_char_boundary(s, i);
+            let ch = s[p..i].chars().next().unwrap_or(' ');
+            if is_sep(ch) {
+                break;
+            }
+            i = p;
+        }
+        i
+    }
+
+    fn next_word_boundary(s: &str, idx: usize) -> usize {
+        let mut i = idx.min(s.len());
+        let len = s.len();
+        let is_sep = |c: char| c.is_whitespace() || c == '/' || c == '-' || c == '_' || c == '.';
+        while i < len {
+            let ch = s[i..].chars().next().unwrap_or(' ');
+            if is_sep(ch) {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        while i < len {
+            let ch = s[i..].chars().next().unwrap_or(' ');
+            if !is_sep(ch) {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        i
+    }
+
+    fn clamp_cursor(&mut self) {
+        let len = self.list.query.len();
+        if self.cursor > len || !self.list.query.is_char_boundary(self.cursor) {
+            self.cursor = len;
+        }
+        if let Some(a) = self.selection_anchor {
+            if a > len || !self.list.query.is_char_boundary(a) {
+                self.selection_anchor = None;
+            }
+        }
+    }
+
+    fn reset_cursor_to_end(&mut self) {
+        self.cursor = self.list.query.len();
+        self.selection_anchor = None;
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        let a = self.selection_anchor?;
+        let c = self.cursor;
+        if a == c {
+            None
+        } else {
+            Some((a.min(c), a.max(c)))
+        }
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        self.clamp_cursor();
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        self.list.query.drain(start..end);
+        self.cursor = start;
+        self.selection_anchor = None;
+        true
+    }
+
+    fn move_cursor(&mut self, next: usize, extend: bool) {
+        self.clamp_cursor();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor = next.min(self.list.query.len());
+        self.last_typed = Instant::now();
+        self.cursor_visible = true;
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        self.delete_selection();
+        self.clamp_cursor();
+        self.list.query.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.confirm_overwrite = None;
         self.selected = 0;
@@ -795,7 +928,12 @@ impl Quickfiles {
             "k" if k.modifiers.control && k.modifiers.shift && self.browse => {
                 if !self.list.places.is_empty() {
                     self.selected_place = self.selected_place.saturating_sub(1);
-                    self.list.query = directory(&self.list.places[self.selected_place].1);
+                    let dir = directory(&self.list.places[self.selected_place].1);
+                    self.list.query = if self.save {
+                        preserve_filename(&self.list.query, &dir)
+                    } else {
+                        dir
+                    };
                     self.refresh(cx);
                 }
                 return;
@@ -804,7 +942,12 @@ impl Quickfiles {
                 if !self.list.places.is_empty() {
                     let max = self.list.places.len().saturating_sub(1);
                     self.selected_place = (self.selected_place + 1).min(max);
-                    self.list.query = directory(&self.list.places[self.selected_place].1);
+                    let dir = directory(&self.list.places[self.selected_place].1);
+                    self.list.query = if self.save {
+                        preserve_filename(&self.list.query, &dir)
+                    } else {
+                        dir
+                    };
                     self.refresh(cx);
                 }
                 return;
@@ -835,23 +978,127 @@ impl Quickfiles {
                 return;
             }
             _ if !self.browse => return,
-            "tab" => return self.choose(self.selected, true, false, w, cx),
-            "backspace" | "delete" if k.modifiers.control => {
-                delete_word(&mut self.list.query);
+            "tab" => {
+                self.choose(self.selected, true, false, w, cx);
+                self.reset_cursor_to_end();
+                return;
             }
-            "backspace" => {
-                self.list.query.pop();
+            "a" if k.modifiers.control => {
+                self.selection_anchor = Some(0);
+                self.cursor = self.list.query.len();
+                self.last_typed = Instant::now();
+                self.cursor_visible = true;
+                cx.notify();
+                return;
             }
-            "l" if k.modifiers.control => self.list.query.clear(),
-            "v" if k.modifiers.control => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    self.list.query.push_str(text.trim())
+            "c" if k.modifiers.control => {
+                self.clamp_cursor();
+                let text = if let Some((start, end)) = self.selection_range() {
+                    self.list.query[start..end].to_string()
+                } else {
+                    self.list.query.clone()
+                };
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                return;
+            }
+            "x" if k.modifiers.control => {
+                self.clamp_cursor();
+                if let Some((start, end)) = self.selection_range() {
+                    let text = self.list.query[start..end].to_string();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.delete_selection();
+                } else {
+                    return;
                 }
             }
-            "space" => self.list.query.push(' '),
+            "left" => {
+                self.clamp_cursor();
+                let next = if !k.modifiers.shift {
+                    if let Some((start, _)) = self.selection_range() {
+                        start
+                    } else if k.modifiers.control {
+                        Self::prev_word_boundary(&self.list.query, self.cursor)
+                    } else {
+                        Self::prev_char_boundary(&self.list.query, self.cursor)
+                    }
+                } else if k.modifiers.control {
+                    Self::prev_word_boundary(&self.list.query, self.cursor)
+                } else {
+                    Self::prev_char_boundary(&self.list.query, self.cursor)
+                };
+                self.move_cursor(next, k.modifiers.shift);
+                cx.notify();
+                return;
+            }
+            "right" => {
+                self.clamp_cursor();
+                let next = if !k.modifiers.shift {
+                    if let Some((_, end)) = self.selection_range() {
+                        end
+                    } else if k.modifiers.control {
+                        Self::next_word_boundary(&self.list.query, self.cursor)
+                    } else {
+                        Self::next_char_boundary(&self.list.query, self.cursor)
+                    }
+                } else if k.modifiers.control {
+                    Self::next_word_boundary(&self.list.query, self.cursor)
+                } else {
+                    Self::next_char_boundary(&self.list.query, self.cursor)
+                };
+                self.move_cursor(next, k.modifiers.shift);
+                cx.notify();
+                return;
+            }
+            "home" => {
+                self.move_cursor(0, k.modifiers.shift);
+                cx.notify();
+                return;
+            }
+            "end" => {
+                let len = self.list.query.len();
+                self.move_cursor(len, k.modifiers.shift);
+                cx.notify();
+                return;
+            }
+            "backspace" if k.modifiers.control => {
+                if !self.delete_selection() {
+                    let prev = Self::prev_word_boundary(&self.list.query, self.cursor);
+                    self.list.query.drain(prev..self.cursor);
+                    self.cursor = prev;
+                }
+            }
+            "delete" if k.modifiers.control => {
+                if !self.delete_selection() {
+                    let next = Self::next_word_boundary(&self.list.query, self.cursor);
+                    self.list.query.drain(self.cursor..next);
+                }
+            }
+            "backspace" => {
+                if !self.delete_selection() && self.cursor > 0 {
+                    let prev = Self::prev_char_boundary(&self.list.query, self.cursor);
+                    self.list.query.drain(prev..self.cursor);
+                    self.cursor = prev;
+                }
+            }
+            "delete" => {
+                if !self.delete_selection() && self.cursor < self.list.query.len() {
+                    let next = Self::next_char_boundary(&self.list.query, self.cursor);
+                    self.list.query.drain(self.cursor..next);
+                }
+            }
+            "l" if k.modifiers.control => {
+                self.list.query.clear();
+                self.reset_cursor_to_end();
+            }
+            "v" if k.modifiers.control => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.insert_text(text.trim());
+                }
+            }
+            "space" => self.insert_text(" "),
             _ if !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform => {
                 if let Some(ch) = &k.key_char {
-                    self.list.query.push_str(ch)
+                    self.insert_text(ch);
                 } else {
                     return;
                 }
@@ -952,7 +1199,11 @@ impl Render for Quickfiles {
                     .child(div().truncate().child(title.clone()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.selected_place = i;
-                        s.list.query = q.clone();
+                        s.list.query = if s.save {
+                            preserve_filename(&s.list.query, &q)
+                        } else {
+                            q.clone()
+                        };
                         s.refresh(cx)
                     }))
                     .on_mouse_down(
@@ -1156,21 +1407,51 @@ impl Render for Quickfiles {
                     .items_center()
                     .overflow_hidden()
                     .justify_center()
-                    .child(div().truncate().child(if self.confirm_overwrite.is_some() {
-                        "File exists — press Enter again to replace".to_string()
+                    .child(if self.confirm_overwrite.is_some() {
+                        div()
+                            .truncate()
+                            .child("File exists — press Enter again to replace".to_string())
+                            .into_any_element()
                     } else if self.browse {
-                        l.query.clone()
+                        let q = &l.query;
+                        let cur = self.cursor.min(q.len());
+                        let cur = if q.is_char_boundary(cur) {
+                            cur
+                        } else {
+                            q.len()
+                        };
+                        let sel = self
+                            .selection_anchor
+                            .filter(|&a| a <= q.len() && q.is_char_boundary(a) && a != cur)
+                            .map(|a| (a.min(cur), a.max(cur)));
+                        let cursor_bar = div()
+                            .w(px(1.))
+                            .h(px(15.))
+                            .flex_none()
+                            .when(self.cursor_visible, |c| c.bg(crate::config::text_color()));
+                        let mut line = div().flex().items_center().min_w_0().overflow_hidden();
+                        if let Some((start, end)) = sel {
+                            let before = q[..start].to_string();
+                            let selected = q[start..end].to_string();
+                            let after = q[end..].to_string();
+                            line = line.child(before).child(
+                                div()
+                                    .bg(crate::config::accent_color_alpha(0x55))
+                                    .child(selected),
+                            );
+                            if cur == start {
+                                line = line.child(cursor_bar).child(after);
+                            } else {
+                                line = line.child(after).child(cursor_bar);
+                            }
+                        } else {
+                            let before = q[..cur].to_string();
+                            let after = q[cur..].to_string();
+                            line = line.child(before).child(cursor_bar).child(after);
+                        }
+                        line.into_any_element()
                     } else {
-                        String::new()
-                    }))
-                    .when(self.browse, |el| {
-                        el.child(
-                            div()
-                                .w(px(1.))
-                                .h(px(15.))
-                                .flex_none()
-                                .when(self.cursor_visible, |c| c.bg(crate::config::text_color())),
-                        )
+                        div().into_any_element()
                     }),
             );
         let panel = self.popup.corners.apply_bottom_rounding(

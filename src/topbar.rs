@@ -1,3 +1,6 @@
+use crate::ui::recording_window::{
+    recording_widget_height, RecordingWidget, RECORDING_WIDGET_WIDTH,
+};
 use crate::ui::clipboard_window::{
     clipboard_widget_height, ClipboardStart, ClipboardWidget, CLIPBOARD_DIVIDER_HEIGHT,
     CLIPBOARD_PREVIEW_WIDTH, CLIPBOARD_WIDTH,
@@ -58,6 +61,7 @@ enum PopupKind {
     Clock,
     Quickfiles,
     Clipboard,
+    Recording,
     Updates,
     Audio,
     Battery,
@@ -66,7 +70,7 @@ enum PopupKind {
 }
 
 impl PopupKind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::AppMenu,
         Self::Language,
         Self::Network,
@@ -75,6 +79,7 @@ impl PopupKind {
         Self::Clock,
         Self::Quickfiles,
         Self::Clipboard,
+        Self::Recording,
         Self::Updates,
         Self::Audio,
         Self::Battery,
@@ -92,6 +97,7 @@ impl PopupKind {
             Self::Clock => "clock",
             Self::Quickfiles => "quickfiles",
             Self::Clipboard => "clipboard",
+            Self::Recording => "recording",
             Self::Updates => "updates",
             Self::Audio => "audio",
             Self::Battery => "battery",
@@ -189,6 +195,7 @@ pub struct TopBar {
     clipboard_window: Option<WindowHandle<ClipboardWidget>>,
     clipboard_pending_toggle: Option<bool>,
     clipboard_items: Vec<crate::clipboard::ClipboardEntry>,
+    recording_window: Option<WindowHandle<RecordingWidget>>,
     new_downloads: Arc<Mutex<HashSet<PathBuf>>>,
     quickfiles_shake_gen: u64,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
@@ -255,6 +262,7 @@ impl TopBar {
             clipboard_window: None,
             clipboard_pending_toggle: None,
             clipboard_items: Vec::new(),
+            recording_window: None,
             new_downloads: Arc::new(Mutex::new(HashSet::new())),
             quickfiles_shake_gen: 0,
             updates_window: None,
@@ -588,6 +596,8 @@ impl TopBar {
                                 this.toggle_launcher_widget(cx);
                             } else if cmd == "toggle-clipboard" || cmd == "clipboard" {
                                 this.toggle_clipboard_widget_at(None, cx);
+                            } else if cmd == "toggle-recording" || cmd == "recording" || cmd == "record" {
+                                this.toggle_recording_widget_at(None, cx);
                             }
                         })
                         .is_ok();
@@ -1087,6 +1097,14 @@ impl TopBar {
                         .unwrap_or(false);
                 }
             }
+            PopupKind::Recording => {
+                if let Some(h) = &self.recording_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.recording_window = None;
+                }
+            }
             PopupKind::Updates => {
                 if let Some(h) = &self.updates_window {
                     if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
@@ -1181,6 +1199,11 @@ impl TopBar {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
+            PopupKind::Recording => {
+                if let Some(h) = self.recording_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
             PopupKind::Updates => {
                 if let Some(h) = self.updates_window.take() {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
@@ -1238,6 +1261,7 @@ impl TopBar {
             PopupKind::Clock => self.toggle_time_widget(synth_event, cx),
             PopupKind::Quickfiles => self.toggle_quickfiles(synth_event, false, window, cx),
             PopupKind::Clipboard => self.toggle_clipboard_widget(synth_event, cx),
+            PopupKind::Recording => self.toggle_recording_widget(synth_event, cx),
             PopupKind::Updates => self.toggle_updates_widget(synth_event, cx),
             PopupKind::Battery => self.toggle_battery_widget(synth_event, window, cx),
             PopupKind::Theme => self.toggle_theme_widget(synth_event, window, cx),
@@ -1871,6 +1895,87 @@ impl TopBar {
                 if this.clipboard_pending_toggle.take() == Some(true) {
                     this.toggle_clipboard_widget_at(None, cx);
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_recording_widget(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.toggle_recording_widget_at(Some(event), cx);
+    }
+
+    fn toggle_recording_widget_at(
+        &mut self,
+        event: Option<&MouseDownEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.recording_window.take() {
+            let _ = handle.update(cx, |w, window, cx| w.start_close(window, cx));
+            return;
+        }
+
+        let right_distance = if let Some(ev) = event {
+            self.record_position("recording", ev, cx).right_distance
+        } else {
+            self.pill_bounds
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&PopupKind::Recording).copied())
+                .map(|b| (self.bar_width - b.origin.x.as_f32() - b.size.width.as_f32()).max(0.0))
+                .unwrap_or(24.0)
+        };
+
+        let display_h = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next())
+            .map(|d| f32::from(d.bounds().size.height))
+            .unwrap_or(1080.0);
+        let max_height = (display_h - 64.0).max(200.0);
+
+        let is_rec = crate::recorder::is_recording();
+        let has_last = crate::recorder::last_recording_path().is_some();
+        let widget_height = recording_widget_height(is_rec, false, has_last, max_height);
+        let (right_margin, corners) =
+            right_aligned_placement(right_distance, RECORDING_WIDGET_WIDTH);
+        let spec = PopupWindowSpec {
+            namespace: "tybar-recording",
+            app_id: "tybar-recording",
+            content_width: RECORDING_WIDGET_WIDTH,
+            height: widget_height,
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: right_margin,
+            },
+            layer: Layer::Top,
+            is_resizable: false,
+        };
+        let options = build_popup_window_options(cx, spec);
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                RecordingWidget::new(
+                    window,
+                    cx,
+                    Vec::new(),
+                    widget_height,
+                    max_height,
+                    corners,
+                )
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let handle = open_task.await.ok();
+            let _ = this.update(cx, |this, _cx| {
+                this.recording_window = handle;
+            });
+            let Some(handle) = handle else {
+                return;
+            };
+            let monitors = cx
+                .background_executor()
+                .spawn(async move { crate::recorder::list_monitors() })
+                .await;
+            let _ = handle.update(cx, |w, _window, cx| {
+                w.set_monitors(monitors, cx);
             });
         })
         .detach();
@@ -3044,6 +3149,30 @@ impl Render for TopBar {
                 }),
             );
         elements.insert("clipboard", clipboard_pill.into_any_element());
+        let recording_active = crate::recorder::is_recording();
+        let recording_icon_color = if recording_active {
+            let c = crate::config::danger_color();
+            (((c.r * 255.0).round() as u32) << 16)
+                | (((c.g * 255.0).round() as u32) << 8)
+                | ((c.b * 255.0).round() as u32)
+        } else {
+            crate::config::accent_rgb()
+        };
+        let recording_pill = self
+            .module_pill(
+                "recording",
+                Some(("icons/camera-video.svg", recording_icon_color)),
+                if recording_active { "REC" } else { "" },
+                14.,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _window, cx| {
+                    this.toggle_recording_widget(event, cx);
+                }),
+            );
+        elements.insert("recording", recording_pill.into_any_element());
         elements.insert("updates", updates.into_any_element());
         elements.insert("audio", audio.into_any_element());
         elements.insert("bluetooth", bluetooth.into_any_element());

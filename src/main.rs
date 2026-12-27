@@ -8,6 +8,7 @@ mod config;
 mod language;
 mod launcher;
 mod portal;
+mod recorder;
 mod sysmon;
 mod topbar;
 mod tray;
@@ -504,6 +505,16 @@ fn main() {
     ) {
         if let Err(e) = send_ipc_command("toggle-clipboard") {
             eprintln!("Failed to send clipboard command to tybar: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("recording") | Some("toggle-recording") | Some("record")
+    ) {
+        if let Err(e) = send_ipc_command("toggle-recording") {
+            eprintln!("Failed to send recording command to tybar: {e}");
             std::process::exit(1);
         }
         return;
