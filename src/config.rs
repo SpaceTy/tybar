@@ -78,35 +78,6 @@ pub enum ColorKey {
 }
 
 impl ColorKey {
-    pub const ALL: &'static [ColorKey] = &[
-        Self::Background,
-        Self::Accent,
-        Self::SecondaryAccent,
-        Self::Switch,
-        Self::Slider,
-        Self::Cpu,
-        Self::Memory,
-        Self::Disk,
-        Self::Power,
-        Self::Success,
-        Self::Danger,
-        Self::Clock,
-        Self::Audio,
-        Self::Bluetooth,
-        Self::Updates,
-        Self::Quickfiles,
-        Self::WifiText,
-        Self::WifiIcon,
-        Self::Highlight,
-        Self::WorkspaceText,
-        Self::ArchLogo,
-        Self::PowerButton,
-        Self::Text,
-        Self::TimeText,
-        Self::Hardware,
-        Self::Battery,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Background => "Background",
