@@ -715,11 +715,15 @@ impl Quickfiles {
             self.refresh(cx);
         } else if e.folder {
             let path = e.path.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = std::process::Command::new("xdg-open").arg(path).status();
-                })
-                .detach();
+            if let Some(tx) = self.pick_tx.take() {
+                let _ = tx.send(Some(path));
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = std::process::Command::new("xdg-open").arg(path).status();
+                    })
+                    .detach();
+            }
             self.start_close(w, cx);
         } else {
             let path = e.path.clone();
