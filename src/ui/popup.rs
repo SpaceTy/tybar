@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::prelude::*;
 use gpui::{
-    div, point, px, rgb, rgba, size, svg, AnimationExt, App, Bounds, ClickEvent, Context,
+    div, point, px, rgba, size, svg, AnimationExt, App, Bounds, ClickEvent, Context,
     FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Size, Subscription,
     Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
     WindowOptions,
@@ -734,7 +734,7 @@ pub fn header_icon_button(
             svg()
                 .path(icon_path)
                 .size(px(icon_size))
-                .text_color(rgb(0xffffff)),
+                .text_color(crate::config::text_color()),
         )
 }
 
@@ -759,7 +759,7 @@ pub fn refresh_button(
     let icon = svg()
         .path("icons/refresh.svg")
         .size(px(22.))
-        .text_color(rgb(0xffffff));
+        .text_color(crate::config::text_color());
 
     let icon_el: gpui::AnyElement = if spinning {
         icon.with_animation(
@@ -794,7 +794,7 @@ pub fn refresh_button(
                 .justify_center()
                 .text_size(px(8.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xffffff))
+                .text_color(crate::config::text_color())
                 .child(format_elapsed(last_updated)),
         )
 }

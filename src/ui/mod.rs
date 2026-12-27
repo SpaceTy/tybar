@@ -7,6 +7,7 @@ pub mod launcher_window;
 pub mod popup;
 pub mod power_window;
 pub mod sound_window;
+pub mod theme_window;
 pub mod time_window;
 pub mod updates_window;
 pub mod wifi_window;
@@ -258,7 +259,7 @@ pub fn wrap_widget_animation_with_popup_corners(
     corners: popup::PopupCorners,
     body: impl IntoElement,
 ) -> impl IntoElement {
-    use gpui::{prelude::*, px, rgba, svg};
+    use gpui::{prelude::*, px, svg};
 
     const CORNER_SIZE: f32 = popup::CORNER_FILLET_SIZE;
     let h = height.max(CORNER_SIZE);
@@ -297,7 +298,7 @@ pub fn wrap_widget_animation_with_popup_corners(
                         svg()
                             .path(path)
                             .size(px(CORNER_SIZE))
-                            .text_color(rgba(0x000000ff)),
+                            .text_color(crate::config::theme_color()),
                     )
                 };
                 let static_body = div()
@@ -333,7 +334,7 @@ pub fn wrap_widget_animation_with_popup_corners(
                             svg()
                                 .path(path)
                                 .size(px(CORNER_SIZE))
-                                .text_color(rgba(0x000000ff)),
+                                .text_color(crate::config::theme_color()),
                         )
                     };
                     let static_body =
@@ -361,7 +362,7 @@ pub fn wrap_widget_animation_with_popup_corners(
                         svg()
                             .path(path)
                             .size(px(CORNER_SIZE))
-                            .text_color(rgba(0x000000ff)),
+                            .text_color(crate::config::theme_color()),
                     )
                 };
                 let static_body =
@@ -420,7 +421,7 @@ pub fn wrap_widget_animation_with_popup_corners(
                 svg()
                     .path(path)
                     .size(px(CORNER_SIZE))
-                    .text_color(rgba(0x000000ff)),
+                    .text_color(crate::config::theme_color()),
             )
     };
 

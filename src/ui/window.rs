@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, rgba, svg, ClickEvent, Context, Render, Subscription, Window};
+use gpui::{div, px, rgb, svg, ClickEvent, Context, Render, Subscription, Window};
 use bluer::Address;
 
 use crate::bluetooth::{BluetoothDevice, BluetoothService};
@@ -260,7 +260,7 @@ impl BluetoothWidget {
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let icon_color = if self.powered {
-            rgb(0xffffff)
+            crate::config::text_color()
         } else {
             rgb(0x666666)
         };
@@ -359,7 +359,7 @@ impl BluetoothWidget {
                         .flex()
                         .items_center()
                         .px(px(8.))
-                        .text_color(rgba(0xffffffb3))
+                        .text_color(crate::config::text_color_alpha(0xb3))
                         .child("No devices found"),
                 )
             })
@@ -393,14 +393,14 @@ impl Render for BluetoothWidget {
                         .gap(px(BLUETOOTH_GAP))
                         .p(px(BLUETOOTH_PADDING)),
                 )
-                .bg(rgba(0x000000ff))
-                .text_color(rgb(0xffffff))
+                .bg(crate::config::theme_color())
+                .text_color(crate::config::text_color())
                 .text_sm(),
             cx,
             |w| &mut w.popup,
         )
         .child(self.render_header(cx))
-        .child(div().h(px(BLUETOOTH_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
+        .child(div().h(px(BLUETOOTH_DIVIDER_HEIGHT)).w_full().bg(crate::config::text_color_alpha(0x33)))
         .child(self.render_device_list(cx));
 
         self.popup.wrap_panel(

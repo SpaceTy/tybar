@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, point, px, rgb, rgba, size, Bounds, Context, FocusHandle, FontWeight,
+    canvas, div, point, px, rgba, size, Bounds, Context, FocusHandle, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
     Render, Subscription, Window,
 };
@@ -637,11 +637,11 @@ impl Render for TimeWidget {
         let current_region = region_label(&current_tz);
 
         let timer_color = if timer_snapshot.finished {
-            rgb(0xf38ba8)
+            crate::config::danger_color()
         } else if timer_snapshot.running {
-            rgb(0xa6e3a1)
+            crate::config::success_color()
         } else {
-            rgb(0xffffff)
+            crate::config::text_color()
         };
 
         let remaining = timer_snapshot.remaining_secs as f32;
@@ -649,11 +649,11 @@ impl Render for TimeWidget {
         let partial_ratio = (remaining % SECS_PER_ROTATION) / SECS_PER_ROTATION;
         let knob_angle = -PI / 2.0 + 2.0 * PI * partial_ratio;
         let dial_accent = if timer_snapshot.finished {
-            rgb(0xf38ba8)
+            crate::config::danger_color()
         } else if timer_snapshot.running {
-            rgb(0xa6e3a1)
+            crate::config::success_color()
         } else {
-            rgb(0x89b4fa)
+            crate::config::accent_color()
         };
         let dial_bounds_for_paint = self.dial_bounds.clone();
         let show_full_base = full_rotations >= 1;
@@ -686,7 +686,7 @@ impl Render for TimeWidget {
                         let radius = (TIME_DIAL_SIZE / 2.0) - 10.0;
 
                         // Base track
-                        draw_arc(center, radius, -PI / 2.0, 2.0 * PI, 7.0, rgba(0xffffff1a), window);
+                        draw_arc(center, radius, -PI / 2.0, 2.0 * PI, 7.0, crate::config::text_color_alpha(0x1a), window);
 
                         // Minute tick marks (15 ticks per rotation, batched into 2 paths)
                         let mut major_ticks = PathBuilder::stroke(px(1.5));
@@ -713,10 +713,10 @@ impl Render for TimeWidget {
                             b.line_to(p1);
                         }
                         if let Ok(path) = minor_ticks.build() {
-                            window.paint_path(path, rgba(0xffffff28));
+                            window.paint_path(path, crate::config::text_color_alpha(0x28));
                         }
                         if let Ok(path) = major_ticks.build() {
-                            window.paint_path(path, rgba(0xffffff66));
+                            window.paint_path(path, crate::config::text_color_alpha(0x66));
                         }
 
                         // Completed rotation ring underneath when >= 15m
@@ -753,7 +753,7 @@ impl Render for TimeWidget {
                             }
                         }
                         if let Ok(path) = knob.build() {
-                            window.paint_path(path, rgb(0xffffff));
+                            window.paint_path(path, crate::config::text_color());
                         }
                     },
                 )
@@ -776,7 +776,7 @@ impl Render for TimeWidget {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(0xffffff77))
+                            .text_color(crate::config::text_color_alpha(0x77))
                             .child(if full_rotations > 0 {
                                 format!("+{full_rotations}×15m")
                             } else {
@@ -822,16 +822,16 @@ impl Render for TimeWidget {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .bg(if timer_snapshot.running {
-                                rgba(0xf9e2af2e)
+                                crate::config::color_alpha(crate::config::ColorKey::Power, 0x2e)
                             } else {
-                                rgba(0xa6e3a12e)
+                                crate::config::color_alpha(crate::config::ColorKey::Success, 0x2e)
                             })
                             .text_color(if timer_snapshot.running {
-                                rgb(0xf9e2af)
+                                crate::config::power_color()
                             } else {
-                                rgb(0xa6e3a1)
+                                crate::config::success_color()
                             })
-                            .hover(|s| s.bg(rgba(0xffffff26)))
+                            .hover(|s| s.bg(crate::config::text_color_alpha(0x26)))
                             .child(action_label)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Ok(mut t) = this.timer.lock() {
@@ -852,9 +852,9 @@ impl Render for TimeWidget {
                             .justify_center()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .bg(rgba(0xffffff12))
-                            .text_color(rgba(0xffffffbb))
-                            .hover(|s| s.bg(rgba(0xffffff24)))
+                            .bg(crate::config::text_color_alpha(0x12))
+                            .text_color(crate::config::text_color_alpha(0xbb))
+                            .hover(|s| s.bg(crate::config::text_color_alpha(0x24)))
                             .child("Reset")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Ok(mut t) = this.timer.lock() {
@@ -876,7 +876,7 @@ impl Render for TimeWidget {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(0xffffff99))
+                    .text_color(crate::config::text_color_alpha(0x99))
                     .child("WORLD CLOCK"),
             )
             .child(
@@ -888,9 +888,9 @@ impl Render for TimeWidget {
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x89b4fa))
+                    .text_color(crate::config::accent_color())
                     .bg(if self.hovered_id == Some("world-change") || self.picker_open {
-                        rgba(0x89b4fa22)
+                        crate::config::accent_color_alpha(0x22)
                     } else {
                         rgba(0x00000000)
                     })
@@ -910,13 +910,13 @@ impl Render for TimeWidget {
             .h(px(TIME_WORLD_DISPLAY_HEIGHT))
             .px(px(8.))
             .rounded(px(8.))
-            .bg(rgba(0xffffff0f))
+            .bg(crate::config::text_color_alpha(0x0f))
             .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .hover(|s| s.bg(rgba(0xffffff1a)))
+            .hover(|s| s.bg(crate::config::text_color_alpha(0x1a)))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_picker(window, cx);
             }))
@@ -929,13 +929,13 @@ impl Render for TimeWidget {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(crate::config::text_color())
                             .child(current_region),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(0xffffff88))
+                            .text_color(crate::config::text_color_alpha(0x88))
                             .child(self.world_reading.meta.clone()),
                     ),
             )
@@ -943,7 +943,7 @@ impl Render for TimeWidget {
                 div()
                     .text_size(px(20.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xcba6f7))
+                    .text_color(crate::config::clock_color())
                     .child(self.world_reading.time.clone()),
             );
 
@@ -959,7 +959,7 @@ impl Render for TimeWidget {
                 .h(px(13.))
                 .rounded(px(1.))
                 .bg(if cursor_visible {
-                    rgb(0x89b4fa)
+                    crate::config::accent_color()
                 } else {
                     rgba(0x00000000)
                 })
@@ -985,12 +985,12 @@ impl Render for TimeWidget {
                     .px(px(8.))
                     .rounded(px(6.))
                     .cursor_text()
-                    .bg(rgba(0xffffff14))
+                    .bg(crate::config::text_color_alpha(0x14))
                     .border_1()
                     .border_color(if self.search_focused {
-                        rgba(0x89b4fa88)
+                        crate::config::accent_color_alpha(0x88)
                     } else {
-                        rgba(0xffffff14)
+                        crate::config::text_color_alpha(0x14)
                     })
                     .flex()
                     .flex_row()
@@ -1009,14 +1009,14 @@ impl Render for TimeWidget {
                         el.when(self.search_focused, |el| el.child(make_cursor_bar()))
                             .child(
                                 div()
-                                    .text_color(rgba(0xffffff66))
+                                    .text_color(crate::config::text_color_alpha(0x66))
                                     .child("Type city or region…"),
                             )
                     })
                     .when(!self.search_query.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_color(rgb(0xffffff))
+                                .text_color(crate::config::text_color())
                                 .child(self.search_query.clone()),
                         )
                         .when(self.search_focused, |el| el.child(make_cursor_bar()))
@@ -1036,7 +1036,7 @@ impl Render for TimeWidget {
                                 .items_center()
                                 .px(px(8.))
                                 .text_xs()
-                                .text_color(rgba(0xffffff66))
+                                .text_color(crate::config::text_color_alpha(0x66))
                                 .child("No matching regions"),
                         )
                     })
@@ -1055,9 +1055,9 @@ impl Render for TimeWidget {
                             .items_center()
                             .justify_between()
                             .bg(if is_selected {
-                                rgba(0x89b4fa26)
+                                crate::config::accent_color_alpha(0x26)
                             } else if is_hovered {
-                                rgba(0xffffff14)
+                                crate::config::text_color_alpha(0x14)
                             } else {
                                 rgba(0x00000000)
                             })
@@ -1081,16 +1081,16 @@ impl Render for TimeWidget {
                                         FontWeight::MEDIUM
                                     })
                                     .text_color(if is_selected {
-                                        rgb(0x89b4fa)
+                                        crate::config::accent_color()
                                     } else {
-                                        rgb(0xffffff)
+                                        crate::config::text_color()
                                     })
                                     .child(name),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(0xffffff66))
+                                    .text_color(crate::config::text_color_alpha(0x66))
                                     .child(tz),
                             )
                     })),
@@ -1112,8 +1112,8 @@ impl Render for TimeWidget {
                     .gap(px(TIME_GAP))
                     .p(px(TIME_PADDING)),
             )
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
+            .bg(crate::config::theme_color())
+            .text_color(crate::config::text_color())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
             }))
@@ -1150,7 +1150,7 @@ impl Render for TimeWidget {
                     .w_full()
                     .h(px(TIME_DIVIDER_HEIGHT))
                     .flex_shrink_0()
-                    .bg(rgba(0xffffff1f)),
+                    .bg(crate::config::text_color_alpha(0x1f)),
             )
             .child(world_header.flex_shrink_0())
             .child(world_display.flex_shrink_0())

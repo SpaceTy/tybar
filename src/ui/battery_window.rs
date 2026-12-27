@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{canvas, div, point, px, rgb, rgba, svg, Context, FontWeight, PathBuilder, Render, Subscription, Window};
+use gpui::{canvas, div, point, px, rgb, svg, Context, FontWeight, PathBuilder, Render, Subscription, Window};
 
 use crate::battery::{now_unix_secs, BatterySample};
 use crate::ui::popup::{PopupCorners, PopupLifecycle};
@@ -29,15 +29,15 @@ pub struct BatteryWidget {
 
 fn battery_color(pct: u32, charging: bool, plugged: bool) -> gpui::Rgba {
     if charging || plugged {
-        rgb(0xa6e3a1)
+        crate::config::success_color()
     } else if pct <= 20 {
-        rgb(0xf38ba8)
+        crate::config::danger_color()
     } else if pct <= 40 {
         rgb(0xfab387)
     } else if pct <= 60 {
-        rgb(0xf9e2af)
+        crate::config::power_color()
     } else {
-        rgb(0xa6e3a1)
+        crate::config::success_color()
     }
 }
 
@@ -82,7 +82,7 @@ impl BatteryWidget {
             .w_full()
             .h(px(GRAPH_HEIGHT))
             .rounded(px(8.))
-            .bg(rgba(0xffffff0f))
+            .bg(crate::config::text_color_alpha(0x0f))
             .overflow_hidden()
             .child(
                 canvas(
@@ -103,7 +103,7 @@ impl BatteryWidget {
                             grid.line_to(point(bounds.origin.x + px(pad_x + plot_w), y));
                         }
                         if let Ok(path) = grid.build() {
-                            window.paint_path(path, rgba(0xffffff1a));
+                            window.paint_path(path, crate::config::text_color_alpha(0x1a));
                         }
 
                         if samples.len() >= 2 {
@@ -138,7 +138,7 @@ impl BatteryWidget {
                         .items_center()
                         .justify_center()
                         .text_xs()
-                        .text_color(rgba(0xffffff80))
+                        .text_color(crate::config::text_color_alpha(0x80))
                         .child("Collecting battery history…"),
                 )
             })
@@ -175,8 +175,8 @@ impl Render for BatteryWidget {
                         .p(px(PADDING))
                         .gap(px(GAP)),
                 )
-                .bg(rgba(0x000000ff))
-                .text_color(rgb(0xffffff)),
+                .bg(crate::config::theme_color())
+                .text_color(crate::config::text_color()),
             cx,
             |w| &mut w.popup,
         )
@@ -191,13 +191,13 @@ impl Render for BatteryWidget {
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(crate::config::text_color())
                             .child("Battery"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(0xffffff99))
+                            .text_color(crate::config::text_color_alpha(0x99))
                             .child(status_label),
                     )
                     .child(div().flex_1())
@@ -221,7 +221,7 @@ impl Render for BatteryWidget {
                             .flex_row()
                             .items_center()
                             .text_xs()
-                            .text_color(rgba(0xffffff80))
+                            .text_color(crate::config::text_color_alpha(0x80))
                             .child("-24h")
                             .child(div().flex_1())
                             .child("-12h")

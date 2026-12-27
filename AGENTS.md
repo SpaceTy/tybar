@@ -31,3 +31,21 @@ Size every layer-shell popup window to its exact content height and measured wid
 - Give every section a shared, explicit height constant (`PADDING`, `HEADER_ROW_HEIGHT`, `GAP`, `DIVIDER_HEIGHT`, `EMPTY_HEIGHT`, `ROW_HEIGHT`) and use fixed `.h(px(ROW_HEIGHT))` on rows.
 - For list widgets, fetch the initial item list in the background before opening the window so the first frame is already the right height.
 - Do not estimate text widths (`chars * px_per_char`). Measure real sizes with `window.text_system().shape_line(...)` (see `measure_text_width`, `bluetooth_widget_width`, and `wifi_widget_width` in [main.rs](src/main.rs)) and cache the result so `render()` does not re-shape text every frame.
+
+## Assets
+
+Register every new SVG/asset added under `assets/` in `Assets::load` in [assets.rs](src/assets.rs) (`include_bytes!`). Unregistered paths return `None` and render blank without a compile error.
+
+## Outlines
+
+Use the appropriate outline style instead of filled brighter panels:
+- **Corner-only outline** (see `status_card` in [updates_window.rs](src/ui/updates_window.rs#L802-L855)): four `absolute()`-positioned `9px × 9px` divs with `border_t_1`/`border_b_1` + `border_l_1`/`border_r_1` in `rgba(0xffffff44)` on a `.relative()` container, with no background fill.
+- **Full border** (e.g. focused inputs like `updates-password-input`): `border_1().border_color(...)` with rounded corners.
+
+## Theme colors (single source of truth)
+
+**Every visible color in the UI must be configurable** through [config.rs](src/config.rs) (`Config`, `ColorsConfig`, `ColorKey`, and `ThemeColors`) and editable live in the theme customization widget ([theme_window.rs](src/ui/theme_window.rs)).
+
+- Do **not** hardcode `rgb(...)` or `rgba(...)` literals for visible backgrounds, accents, switches, sliders, icons, borders, highlights, or text in widgets or `topbar.rs`.
+- Read colors from the `crate::config::*` accessors (e.g. `background_color()`, `accent_color()`, `secondary_accent_color()`, `switch_color()`, `slider_color()`, `text_color()`, `text_color_alpha(alpha)`, `accent_color_alpha(alpha)`, `cpu_color()`, `memory_color()`, `disk_color()`, `power_color()`, `success_color()`, `danger_color()`, `clock_color()`, `wifi_text_color()`, `wifi_icon_rgb()`, `highlight_color()`, `workspace_text_color()`, `arch_logo_rgb()`, `power_button_color()`, `battery_color()`, `hardware_color()`).
+- When adding a new UI element with a distinct color role, add its key to `ColorsConfig`, `ColorKey`, `ThemeColors`, `couple_to_accent`, `set_color`, and `save_colors_to_config` in [config.rs](src/config.rs), and increment `THEME_ROWS` in [theme_window.rs](src/ui/theme_window.rs) so it appears in the live color picker.

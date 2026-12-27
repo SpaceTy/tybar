@@ -124,18 +124,26 @@ pub fn fetch_pending_updates() -> Vec<PackageUpdate> {
 }
 
 pub fn updates_widget_height(item_count: usize) -> f32 {
+    updates_widget_height_with_action(item_count, false)
+}
+
+fn updates_widget_height_with_action(item_count: usize, show_action_row: bool) -> f32 {
     let list_height = if item_count == 0 {
         EMPTY_HEIGHT
     } else {
         item_count.min(MAX_VISIBLE_ROWS) as f32 * ROW_HEIGHT
+    };
+    let action_height = if show_action_row {
+        ACTION_ROW_HEIGHT + GAP
+    } else {
+        0.0
     };
     let total = PADDING_TOP
         + HEADER_ROW_HEIGHT
         + GAP
         + STATUS_CARD_HEIGHT
         + GAP
-        + ACTION_ROW_HEIGHT
-        + GAP
+        + action_height
         + DIVIDER_HEIGHT
         + GAP
         + list_height
@@ -685,16 +693,32 @@ impl Render for UpdatesWidget {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        svg()
-                            .path("icons/download.svg")
-                            .size(px(16.))
-                            .text_color(rgb(0x89b4fa)),
+                        div()
+                            .id("updates-icon-run")
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(crate::config::text_color_alpha(0x1a)))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_password_prompt(window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/download.svg")
+                                    .size(px(16.))
+                                    .text_color(crate::config::accent_color()),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(crate::config::text_color())
                             .child("Updates"),
                     ),
             )
@@ -705,19 +729,20 @@ impl Render for UpdatesWidget {
                     .items_center()
                     .gap(px(4.))
                     .child(header_icon_button(
+                        "updates-open-cli",
+                        "icons/terminal.svg",
+                        15.0,
+                        cx.listener(|this, _, window, cx| {
+                            spawn_cli_updater();
+                            this.start_close(window, cx);
+                        }),
+                    ))
+                    .child(header_icon_button(
                         "updates-refresh",
                         "icons/refresh.svg",
                         15.0,
                         cx.listener(|this, _, _, cx| {
                             this.refresh(cx);
-                        }),
-                    ))
-                    .child(header_icon_button(
-                        "updates-close",
-                        "icons/close.svg",
-                        15.0,
-                        cx.listener(|this, _, window, cx| {
-                            this.start_close(window, cx);
                         }),
                     )),
             );
@@ -740,7 +765,7 @@ impl Render for UpdatesWidget {
                         ),
                         "Ready to update via pacman".to_string(),
                         None,
-                        0x89b4fa_u32,
+                        crate::config::accent_rgb(),
                     )
                 }
             }
@@ -748,13 +773,13 @@ impl Render for UpdatesWidget {
                 "Checking for updates...".to_string(),
                 "Running checkupdates".to_string(),
                 Some(0.35),
-                0x89b4fa_u32,
+                crate::config::accent_rgb(),
             ),
             UpdatePhase::Updating { progress, step } => (
                 format!("Updating... {}%", (progress * 100.0).round() as u32),
                 step.clone(),
                 Some(*progress),
-                0x89b4fa_u32,
+                crate::config::accent_rgb(),
             ),
             UpdatePhase::AwaitingConfirm { progress, prompt } => (
                 "Confirmation required".to_string(),
@@ -774,15 +799,60 @@ impl Render for UpdatesWidget {
             ),
         };
 
+        let corner_color = crate::config::text_color_alpha(0x44);
+        let corner_size = 9.0;
         let status_card = div()
+            .relative()
             .h(px(STATUS_CARD_HEIGHT))
             .px(px(12.))
             .py(px(8.))
-            .rounded(px(8.))
-            .bg(rgba(0xffffff0f))
             .flex()
             .flex_col()
             .justify_between()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(corner_size))
+                    .h(px(corner_size))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(corner_color),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(corner_size))
+                    .h(px(corner_size))
+                    .border_t_1()
+                    .border_r_1()
+                    .border_color(corner_color),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(corner_size))
+                    .h(px(corner_size))
+                    .border_b_1()
+                    .border_l_1()
+                    .border_color(corner_color),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(corner_size))
+                    .h(px(corner_size))
+                    .border_b_1()
+                    .border_r_1()
+                    .border_color(corner_color),
+            )
             .child(
                 div()
                     .flex()
@@ -798,7 +868,7 @@ impl Render for UpdatesWidget {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgba(0xffffffa8))
+                            .text_color(crate::config::text_color_alpha(0xa8))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(status_sub),
@@ -809,7 +879,7 @@ impl Render for UpdatesWidget {
                     .h(px(4.))
                     .w_full()
                     .rounded(px(2.))
-                    .bg(rgba(0xffffff1a))
+                    .bg(crate::config::text_color_alpha(0x1a))
                     .overflow_hidden()
                     .when_some(progress_opt, |el, p| {
                         el.child(
@@ -822,72 +892,65 @@ impl Render for UpdatesWidget {
                     }),
             );
 
-        // Actionable buttons: Run Update + Open CLI
+        // Conditional action row: only shown for [Y/n] confirmation or sudo password input.
         let is_awaiting_confirm = matches!(self.phase, UpdatePhase::AwaitingConfirm { .. });
-        let is_updating = matches!(self.phase, UpdatePhase::Updating { .. });
-        let update_label = if is_updating {
-            "Updating..."
-        } else if count > 0 {
-            "Update All"
-        } else {
-            "Check Again"
-        };
-
-        let action_row = if is_awaiting_confirm {
-            div()
-                .h(px(ACTION_ROW_HEIGHT))
-                .flex()
-                .flex_row()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .id("updates-confirm-yes")
-                        .flex_1()
-                        .h_full()
-                        .rounded(px(7.))
-                        .bg(rgba(0xa6e3a1cc))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .active(|s| s.opacity(0.75))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.respond_to_prompt(true, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x11111b))
-                                .child("Yes"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("updates-confirm-no")
-                        .flex_1()
-                        .h_full()
-                        .rounded(px(7.))
-                        .bg(rgba(0xf38ba8cc))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .active(|s| s.opacity(0.75))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.respond_to_prompt(false, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x11111b))
-                                .child("No"),
-                        ),
-                )
-                .into_any_element()
+        let action_row: Option<gpui::AnyElement> = if is_awaiting_confirm {
+            Some(
+                div()
+                    .h(px(ACTION_ROW_HEIGHT))
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("updates-confirm-yes")
+                            .flex_1()
+                            .h_full()
+                            .rounded(px(7.))
+                            .bg(crate::config::color_alpha(crate::config::ColorKey::Success, 0xcc))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.respond_to_prompt(true, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x11111b))
+                                    .child("Yes"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("updates-confirm-no")
+                            .flex_1()
+                            .h_full()
+                            .rounded(px(7.))
+                            .bg(crate::config::color_alpha(crate::config::ColorKey::Danger, 0xcc))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.respond_to_prompt(false, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x11111b))
+                                    .child("No"),
+                            ),
+                    )
+                    .into_any_element(),
+            )
         } else if self.prompting_password {
             let masked = if self.password_input.is_empty() {
                 "Enter sudo password...".to_string()
@@ -897,158 +960,101 @@ impl Render for UpdatesWidget {
             let text_color = if self.password_input.is_empty() {
                 rgba(0xffffff66)
             } else {
-                rgb(0xffffff)
+                crate::config::text_color()
             };
 
-            div()
-                .h(px(ACTION_ROW_HEIGHT))
-                .flex()
-                .flex_row()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("updates-password-input")
-                        .flex_1()
-                        .h_full()
-                        .px(px(10.))
-                        .rounded(px(7.))
-                        .bg(rgba(0xffffff14))
-                        .border_1()
-                        .border_color(rgba(0x89b4fa88))
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .cursor_text()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(text_color)
-                                .whitespace_nowrap()
-                                .child(masked),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("updates-password-submit")
-                        .px(px(12.))
-                        .h_full()
-                        .rounded(px(7.))
-                        .bg(rgba(0x89b4facc))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .active(|s| s.opacity(0.75))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_password(cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x11111b))
-                                .child("Run"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("updates-password-cancel")
-                        .w(px(ACTION_ROW_HEIGHT))
-                        .h_full()
-                        .rounded(px(7.))
-                        .bg(rgba(0xffffff1a))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff28)))
-                        .active(|s| s.opacity(0.75))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_password_prompt(cx);
-                        }))
-                        .child(
-                            svg()
-                                .path("icons/close.svg")
-                                .size(px(13.))
-                                .text_color(rgb(0xffffff)),
-                        ),
-                )
-                .into_any_element()
+            Some(
+                div()
+                    .h(px(ACTION_ROW_HEIGHT))
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("updates-password-input")
+                            .flex_1()
+                            .h_full()
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .bg(crate::config::text_color_alpha(0x14))
+                            .border_1()
+                            .border_color(crate::config::accent_color_alpha(0x88))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(text_color)
+                                    .whitespace_nowrap()
+                                    .child(masked),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("updates-password-submit")
+                            .px(px(12.))
+                            .h_full()
+                            .rounded(px(7.))
+                            .bg(crate::config::accent_color_alpha(0xcc))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_password(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x11111b))
+                                    .child("Run"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("updates-password-cancel")
+                            .w(px(ACTION_ROW_HEIGHT))
+                            .h_full()
+                            .rounded(px(7.))
+                            .bg(crate::config::text_color_alpha(0x1a))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(crate::config::text_color_alpha(0x28)))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_password_prompt(cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/close.svg")
+                                    .size(px(13.))
+                                    .text_color(crate::config::text_color()),
+                            ),
+                    )
+                    .into_any_element(),
+            )
         } else {
-            div()
-                .h(px(ACTION_ROW_HEIGHT))
-                .flex()
-                .flex_row()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .id("updates-run-btn")
-                        .flex_1()
-                        .h_full()
-                        .rounded(px(7.))
-                        .bg(if is_updating {
-                            rgba(0x89b4fa40)
-                        } else {
-                            rgba(0x89b4facc)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .active(|s| s.opacity(0.75))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_password_prompt(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x11111b))
-                                .child(update_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("updates-open-cli-btn")
-                        .flex_1()
-                        .h_full()
-                        .rounded(px(7.))
-                        .bg(rgba(0xffffff1a))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff28)))
-                        .active(|s| s.opacity(0.75))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            spawn_cli_updater();
-                            this.start_close(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xffffff))
-                                .child("Open CLI"),
-                        ),
-                )
-                .into_any_element()
+            None
         };
 
         let divider = div()
             .h(px(DIVIDER_HEIGHT))
             .w_full()
-            .bg(rgba(0xffffff1f));
+            .bg(crate::config::text_color_alpha(0x1f));
 
         // Package list
         let list_section = if self.updates.is_empty() {
@@ -1058,7 +1064,7 @@ impl Render for UpdatesWidget {
                 .items_center()
                 .justify_center()
                 .text_size(px(12.5))
-                .text_color(rgba(0xffffff88))
+                .text_color(crate::config::text_color_alpha(0x88))
                 .child("No pending packages")
                 .into_any_element()
         } else {
@@ -1101,7 +1107,7 @@ impl Render for UpdatesWidget {
                             div()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xffffff))
+                                .text_color(crate::config::text_color())
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .child(pkg.name.clone()),
@@ -1109,7 +1115,7 @@ impl Render for UpdatesWidget {
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgba(0xffffff88))
+                                .text_color(crate::config::text_color_alpha(0x88))
                                 .whitespace_nowrap()
                                 .child(format!("{} → {}", pkg.current, pkg.next)),
                         ),
@@ -1143,7 +1149,7 @@ impl Render for UpdatesWidget {
         )
         .child(header)
         .child(status_card)
-        .child(action_row)
+        .when_some(action_row, |el, row| el.child(row))
         .child(divider)
         .child(list_section);
 

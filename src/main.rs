@@ -242,6 +242,28 @@ pub fn build_battery_window_options(
     )
 }
 
+pub fn build_theme_window_options(
+    cx: &App,
+    right_margin_override: Option<f32>,
+    corners: PopupCorners,
+) -> WindowOptions {
+    build_popup_window_options(
+        cx,
+        PopupWindowSpec {
+            namespace: "theme-widget",
+            app_id: "com.themewidget",
+            content_width: crate::ui::theme_window::THEME_WIDTH,
+            height: crate::ui::theme_window::theme_widget_height(),
+            corners,
+            horizontal: PopupHorizontal::Right {
+                margin: default_right_margin(cx, right_margin_override),
+            },
+            layer: Layer::Top,
+            is_resizable: false,
+        },
+    )
+}
+
 pub fn build_hardware_window_options(
     cx: &App,
     right_margin_override: Option<f32>,
@@ -467,6 +489,13 @@ fn main() {
 
     let config_start = Instant::now();
     let config = Config::load();
+    crate::config::init_theme_colors(
+        &config.background_color,
+        &config.accent_color,
+        &config.secondary_accent_color,
+        &config.colors,
+        config.rotate_accent_hue_speed,
+    );
     println!(
         "[SPEED] Config::load() took: {:.2?}",
         config_start.elapsed()

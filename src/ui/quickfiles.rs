@@ -111,7 +111,7 @@ fn resolve_file_icon(path: &Path, folder: bool) -> Option<PathBuf> {
 
 fn file_icon(path: &Path, folder: bool) -> (&'static str, u32) {
     if folder {
-        return ("📁", 0x89b4fa);
+        return ("📁", crate::config::accent_rgb());
     }
     let ext = path
         .extension()
@@ -231,7 +231,7 @@ impl Render for DraggedFile {
             .bg(rgb(0x1e1e26))
             .border_1()
             .border_color(rgb(0x45475a))
-            .text_color(rgb(0xffffff))
+            .text_color(crate::config::text_color())
             .text_size(px(FONT))
             .child(icon_el)
             .child(self.name.clone())
@@ -748,14 +748,14 @@ impl Render for Quickfiles {
                 row()
                     .id(i)
                     .gap(px(6.))
-                    .border_1()
+                    .border(px(0.5))
                     .border_color(if active {
-                        rgb(0x89b4fa)
+                        crate::config::accent_color()
                     } else {
                         rgb(0x313244)
                     })
                     .when(active, |d| d.bg(rgb(0x202735)))
-                    .text_color(rgb(0x89b4fa))
+                    .text_color(crate::config::accent_color())
                     .when_some(icon_path.clone(), |el, p| {
                         el.child(img(p).w(px(16.)).h(px(16.)).flex_none())
                     })
@@ -911,7 +911,7 @@ impl Render for Quickfiles {
                                 .w(px(1.))
                                 .h(px(15.))
                                 .flex_none()
-                                .when(self.cursor_visible, |c| c.bg(rgb(0xffffff))),
+                                .when(self.cursor_visible, |c| c.bg(crate::config::text_color())),
                         )
                     }),
             );
@@ -925,8 +925,8 @@ impl Render for Quickfiles {
                 .overflow_hidden()
                 .p(px(PAD))
                 .gap(px(GAP))
-                .bg(rgb(0))
-                .text_color(rgb(0xffffff))
+                .bg(crate::config::theme_color())
+                .text_color(crate::config::text_color())
                 .text_size(px(FONT))
                 .on_key_down(cx.listener(Self::key)),
         );

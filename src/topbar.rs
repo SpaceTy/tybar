@@ -56,11 +56,12 @@ enum PopupKind {
     Updates,
     Audio,
     Battery,
+    Theme,
     Exit,
 }
 
 impl PopupKind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::AppMenu,
         Self::Language,
         Self::Network,
@@ -71,6 +72,7 @@ impl PopupKind {
         Self::Updates,
         Self::Audio,
         Self::Battery,
+        Self::Theme,
         Self::Exit,
     ];
 
@@ -86,6 +88,7 @@ impl PopupKind {
             Self::Updates => "updates",
             Self::Audio => "audio",
             Self::Battery => "battery",
+            Self::Theme => "theme",
             Self::Exit => "exit",
         }
     }
@@ -166,6 +169,7 @@ pub struct TopBar {
     hovered: Option<String>,
     bt_window: Option<WindowHandle<BluetoothWidget>>,
     battery_window: Option<WindowHandle<BatteryWidget>>,
+    theme_window: Option<WindowHandle<crate::ui::theme_window::ThemeWindow>>,
     language_window: Option<WindowHandle<LanguageWidget>>,
     launcher_window: Option<WindowHandle<LauncherWidget>>,
     launcher_pending_toggle: Option<bool>,
@@ -226,6 +230,7 @@ impl TopBar {
             hovered: None,
             bt_window: None,
             battery_window: None,
+            theme_window: None,
             language_window: None,
             launcher_window: None,
             launcher_apps: Vec::new(),
@@ -872,6 +877,19 @@ impl TopBar {
         })
         .detach();
 
+        // Optional accent hue rotation (degrees/sec from config; 0 = disabled)
+        cx.spawn(async move |_this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let speed = crate::config::rotate_accent_hue_speed();
+            if speed > 0.0 {
+                crate::config::rotate_accent_hue_step(speed * 0.05);
+                let _ = cx.update(|cx| cx.refresh_windows());
+            }
+        })
+        .detach();
+
         // Battery history poll (60s, immediate first sample)
         cx.spawn(async move |_this, cx| loop {
             cx.background_executor()
@@ -979,6 +997,14 @@ impl TopBar {
                     self.battery_window = None;
                 }
             }
+            PopupKind::Theme => {
+                if let Some(h) = &self.theme_window {
+                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                        return true;
+                    }
+                    self.theme_window = None;
+                }
+            }
             PopupKind::AppMenu => {
                 if let Some(h) = self.launcher_window {
                     return h.update(cx, |w, _, cx| {
@@ -1054,6 +1080,11 @@ impl TopBar {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
                 }
             }
+            PopupKind::Theme => {
+                if let Some(h) = self.theme_window.take() {
+                    let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
+                }
+            }
             PopupKind::AppMenu => {
                 if let Some(h) = self.launcher_window {
                     let _ = h.update(cx, |w, window, cx| w.start_close(window, cx));
@@ -1097,6 +1128,7 @@ impl TopBar {
             PopupKind::Quickfiles => self.toggle_quickfiles(synth_event, false, window, cx),
             PopupKind::Updates => self.toggle_updates_widget(synth_event, cx),
             PopupKind::Battery => self.toggle_battery_widget(synth_event, window, cx),
+            PopupKind::Theme => self.toggle_theme_widget(synth_event, window, cx),
             PopupKind::Exit => self.toggle_power_widget(synth_event, cx),
             PopupKind::Audio => self.toggle_sound_widget(synth_event, window, cx),
         }
@@ -1357,6 +1389,49 @@ impl TopBar {
                 let _ = this.update(cx, |this, _| {
                     this.language_window = Some(handle);
                 });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_theme_widget(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.theme_window.take() {
+            if handle
+                .update(cx, |widget, window, cx| {
+                    widget.start_close(window, cx);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let pos = self.record_position("theme", event, cx);
+        let (right_margin, corners) =
+            right_aligned_placement(pos.right_distance, crate::ui::theme_window::THEME_WIDTH);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let open_task = this.update_in(cx, |this, _window, cx| {
+                if this.theme_window.is_some() {
+                    return None;
+                }
+                let options = crate::build_theme_window_options(cx, Some(right_margin), corners);
+                Some(cx.open_window(options, move |window, cx| {
+                    cx.new(move |cx| crate::ui::theme_window::ThemeWindow::new(corners, window, cx))
+                }))
+            });
+
+            if let Ok(Some(open_task)) = open_task {
+                if let Ok(handle) = open_task.await {
+                    let _ = this.update(cx, |this, _| {
+                        this.theme_window = Some(handle);
+                    });
+                }
             }
         })
         .detach();
@@ -1834,7 +1909,7 @@ impl TopBar {
         } else {
             rgba(0x00000000)
         };
-        let fg = rgb(0xffffff);
+        let fg = crate::config::text_color();
 
         let mut el = div()
             .id(id)
@@ -1904,7 +1979,7 @@ impl Render for TopBar {
 
         // Left: Arch logo button
         let arch = self
-            .module_pill("arch", Some(("icons/arch.svg", 0xf38ba8)), "", 15.0, cx)
+            .module_pill("arch", Some(("icons/arch.svg", crate::config::arch_logo_rgb())), "", 15.0, cx)
             .mr(px(0.))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1993,13 +2068,15 @@ impl Render for TopBar {
             let ws_key = format!("ws-{idx}");
             let is_hovered = self.hovered.as_deref() == Some(ws_key.as_str());
             let bg_color = if ws.is_focused {
-                rgba(0xffffff2e)
+                let mut h = crate::config::highlight_color();
+                h.a = 0.25;
+                h
             } else if is_hovered {
                 rgba(0xffffff1a)
             } else {
                 rgba(0x00000000)
             };
-            let fg_color = rgb(0xffffff);
+            let fg_color = crate::config::workspace_text_color();
             let ws_key_hover = ws_key.clone();
             ws_row = ws_row.child(
                 div()
@@ -2110,7 +2187,7 @@ impl Render for TopBar {
                                         .path(path)
                                         .size(px(icon_size))
                                         .flex_none()
-                                        .text_color(rgb(0xcdd6f4)),
+                                        .text_color(crate::config::wifi_text_color()),
                                 ),
                         )
                     });
@@ -2120,7 +2197,7 @@ impl Render for TopBar {
                 .child(wifi_icon_el)
                 .child(s.network.clone())
         } else {
-            self.module_pill("network", Some(("icons/wifi.svg", 0xf38ba8)), "Disconnected", 14.0, cx)
+            self.module_pill("network", Some(("icons/wifi.svg", crate::config::wifi_icon_rgb())), "Disconnected", 14.0, cx)
         }
         .on_mouse_down(
             MouseButton::Left,
@@ -2167,7 +2244,7 @@ impl Render for TopBar {
                     .to_string();
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(0xcdd6f4))
+                    .text_color(crate::config::wifi_text_color())
                     .child(initial)
                     .into_any_element()
             };
@@ -2258,7 +2335,7 @@ impl Render for TopBar {
         let updates_base = self
             .module_pill(
                 "updates",
-                Some(("icons/download.svg", 0x89b4fa)),
+                Some(("icons/download.svg", crate::config::updates_rgb())),
                 s.updates.to_string(),
                 14.0,
                 cx,
@@ -2278,7 +2355,7 @@ impl Render for TopBar {
             );
         let updates = if updates_alerting {
             updates_base
-                .text_color(rgb(0xf38ba8))
+                .text_color(crate::config::danger_color())
                 .with_animation(
                     "updates-confirm-alert",
                     Animation::new(Duration::from_millis(800)).repeat(),
@@ -2303,7 +2380,7 @@ impl Render for TopBar {
         let (vol_icon, vol_color) = if s.volume_muted {
             ("icons/audio-volume-muted.svg", 0xf38ba8)
         } else {
-            ("icons/audio-volume-high.svg", 0x89b4fa)
+            ("icons/audio-volume-high.svg", crate::config::audio_rgb())
         };
         let audio = self
             .module_pill(
@@ -2324,7 +2401,7 @@ impl Render for TopBar {
         let bluetooth = self
             .module_pill(
                 "bluetooth",
-                Some(("icons/bluetooth.svg", 0x89b4fa)),
+                Some(("icons/bluetooth.svg", crate::config::bluetooth_rgb())),
                 s.bt_status.clone(),
                 14.0,
                 cx,
@@ -2338,15 +2415,13 @@ impl Render for TopBar {
 
         // Right: battery (colored icon, white text)
         let (bat_icon, bat_color) = if s.battery_charging || s.battery_plugged {
-            ("icons/battery-charging.svg", 0xa6e3a1)
+            ("icons/battery-charging.svg", crate::config::get_color(crate::config::ColorKey::Success) >> 8)
         } else if s.battery_pct <= 20 {
-            ("icons/battery.svg", 0xf38ba8)
-        } else if s.battery_pct <= 40 {
-            ("icons/battery.svg", 0xfab387)
-        } else if s.battery_pct <= 60 {
-            ("icons/battery.svg", 0xf9e2af)
+            ("icons/battery.svg", crate::config::get_color(crate::config::ColorKey::Danger) >> 8)
+        } else if s.battery_pct <= 40 || s.battery_pct <= 60 {
+            ("icons/battery.svg", crate::config::get_color(crate::config::ColorKey::Power) >> 8)
         } else {
-            ("icons/battery.svg", 0xa6e3a1)
+            ("icons/battery.svg", crate::config::get_color(crate::config::ColorKey::Success) >> 8)
         };
         let battery = self
             .module_pill(
@@ -2356,6 +2431,7 @@ impl Render for TopBar {
                 14.0,
                 cx,
             )
+            .text_color(crate::config::battery_color())
             .gap(px(10.))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2386,7 +2462,8 @@ impl Render for TopBar {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
+                        .text_color(crate::config::hardware_color())
+                        .text_color(crate::config::text_color())
                         .child(value),
                 )
         };
@@ -2400,7 +2477,7 @@ impl Render for TopBar {
             .when(self.hardware_expanded, |el| {
                 el.bg(rgba(0xffffff14))
                     .border_1()
-                    .border_color(rgba(0xcba6f755))
+                    .border_color(crate::config::secondary_accent_color_alpha(0x55))
                     .pl(px(4.))
             });
 
@@ -2418,10 +2495,10 @@ impl Render for TopBar {
                 .items_center()
                 .gap(px(2.))
                 .overflow_hidden()
-                .child(hw_chip("C", format!("{}%", s.cpu_pct), rgb(0x89b4fa)))
-                .child(hw_chip("M", format!("{}%", s.mem_pct), rgb(0xcba6f7)))
-                .child(hw_chip("D", format!("{}%", s.disk_pct), rgb(0x94e2d5)))
-                .child(hw_chip("P", s.power_watts.clone(), rgb(0xf9e2af)))
+                .child(hw_chip("C", format!("{}%", s.cpu_pct), crate::config::cpu_color()))
+                .child(hw_chip("M", format!("{}%", s.mem_pct), crate::config::memory_color()))
+                .child(hw_chip("D", format!("{}%", s.disk_pct), crate::config::disk_color()))
+                .child(hw_chip("P", s.power_watts.clone(), crate::config::power_color()))
                 .with_animation(
                     ("hardware-drawer-anim", if closing { 1usize } else { 0usize }),
                     anim,
@@ -2497,7 +2574,7 @@ impl Render for TopBar {
                         .path("icons/cpu.svg")
                         .size(px(15.))
                         .flex_none()
-                        .text_color(rgb(0xcba6f7)),
+                        .text_color(crate::config::clock_color()),
                 )
                 .child(track_pill_bounds(PopupKind::Hardware, self.pill_bounds.clone())),
         );
@@ -2525,7 +2602,7 @@ impl Render for TopBar {
             );
         let clock = if clock_alerting {
             clock_base
-                .text_color(rgb(0xf38ba8))
+                .text_color(crate::config::danger_color())
                 .with_animation(
                     "clock-timer-alert",
                     Animation::new(Duration::from_millis(800)).repeat(),
@@ -2543,7 +2620,9 @@ impl Render for TopBar {
                 )
                 .into_any_element()
         } else {
-            clock_base.into_any_element()
+            clock_base
+                .text_color(crate::config::time_text_color())
+                .into_any_element()
         };
 
         // Right: exit
@@ -2558,7 +2637,7 @@ impl Render for TopBar {
                 gpui::svg()
                     .path("icons/power.svg")
                     .size(px(15.))
-                    .text_color(rgb(0xf38ba8)),
+                    .text_color(crate::config::power_button_color()),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -2582,7 +2661,7 @@ impl Render for TopBar {
         elements.insert("language", lang.into_any_element());
         elements.insert("network", network.into_any_element());
         elements.insert("tray", tray_row.into_any_element());
-        let quickfiles = self.module_pill("quickfiles", Some(("icons/quickfiles.svg", 0x89b4fa)), "", 14., cx)
+        let quickfiles = self.module_pill("quickfiles", Some(("icons/quickfiles.svg", crate::config::quickfiles_rgb())), "", 14., cx)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event, window, cx| {
                 this.toggle_quickfiles(event, false, window, cx);
             }))
@@ -2596,6 +2675,21 @@ impl Render for TopBar {
         elements.insert("battery", battery.into_any_element());
         elements.insert("hardware", hardware.into_any_element());
         elements.insert("clock", clock.into_any_element());
+        let theme_pill = self
+            .module_pill(
+                "theme",
+                Some(("icons/settings.svg", crate::config::accent_rgb())),
+                "",
+                14.,
+                cx,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| {
+                    this.toggle_theme_widget(event, window, cx);
+                }),
+            );
+        elements.insert("theme", theme_pill.into_any_element());
         elements.insert("exit", exit.into_any_element());
 
         let mut left_row = div().flex().flex_row().items_center().gap(px(2.));
@@ -2634,10 +2728,10 @@ impl Render for TopBar {
             .h(px(BAR_HEIGHT))
             .pl(px(10.))
             .pr(px(4.))
-            .bg(rgba(0x000000ff))
+            .bg(crate::config::theme_color())
             .font_family("Fira Sans")
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0xffffff))
+            .text_color(crate::config::text_color())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, _| {
@@ -2780,9 +2874,9 @@ impl Render for TrayMenuPopup {
             .p(px(8.))
             .gap(px(2.))
             .rounded_b(px(12.))
-            .bg(rgba(0x000000ff))
+            .bg(crate::config::theme_color())
             .text_sm()
-            .text_color(rgb(0xffffff));
+            .text_color(crate::config::text_color());
 
         for item in &self.menu.items {
             if item.is_separator {
@@ -2822,7 +2916,7 @@ impl Render for TrayMenuPopup {
                     rgba(0x00000000)
                 })
                 .text_color(if enabled {
-                    rgb(0xffffff)
+                    crate::config::text_color()
                 } else {
                     rgba(0xffffff66)
                 })

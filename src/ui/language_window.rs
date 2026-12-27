@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, rgba, Context, MouseButton, Render, Subscription, Window};
+use gpui::{div, px, rgba, Context, MouseButton, Render, Subscription, Window};
 
 use crate::language::{
     find_next_unblocked, layout_name_to_flag, save_blocked_languages, switch_to_layout_index,
@@ -146,9 +146,9 @@ impl Render for LanguageWidget {
                 let flag = layout_name_to_flag(name);
 
                 let (circle_bg, border_color) = if is_blocked {
-                    (rgba(0xf38ba826), rgb(0xf38ba8))
+                    (crate::config::color_alpha(crate::config::ColorKey::Danger, 0x26), crate::config::danger_color())
                 } else if is_active {
-                    (rgba(0xa6e3a126), rgb(0xa6e3a1))
+                    (crate::config::color_alpha(crate::config::ColorKey::Success, 0x26), crate::config::success_color())
                 } else {
                     (rgba(0xffffff18), rgba(0xffffff33))
                 };
@@ -171,9 +171,9 @@ impl Render for LanguageWidget {
                             el.cursor_pointer()
                                 .hover(|s| {
                                     s.bg(if is_blocked {
-                                        rgba(0xf38ba840)
+                                        crate::config::color_alpha(crate::config::ColorKey::Danger, 0x40)
                                     } else if is_active {
-                                        rgba(0xa6e3a138)
+                                        crate::config::color_alpha(crate::config::ColorKey::Success, 0x38)
                                     } else {
                                         rgba(0xffffff28)
                                     })
@@ -206,8 +206,8 @@ impl Render for LanguageWidget {
                         .justify_center()
                         .p(px(LANGUAGE_PADDING)),
                 )
-                .bg(rgba(0x000000ff))
-                .text_color(rgb(0xffffff)),
+                .bg(crate::config::theme_color())
+                .text_color(crate::config::text_color()),
             cx,
             |w| &mut w.popup,
         )

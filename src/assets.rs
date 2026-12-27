@@ -70,6 +70,7 @@ impl AssetSource for Assets {
             "icons/apps.svg" => Some(include_bytes!("../assets/icons/apps.svg").as_slice()),
             "icons/quickfiles.svg" => Some(include_bytes!("../assets/icons/quickfiles.svg").as_slice()),
             "icons/download.svg" => Some(include_bytes!("../assets/icons/download.svg").as_slice()),
+            "icons/terminal.svg" => Some(include_bytes!("../assets/icons/terminal.svg").as_slice()),
             "icons/cpu.svg" => Some(include_bytes!("../assets/icons/cpu.svg").as_slice()),
             "icons/battery.svg" => Some(include_bytes!("../assets/icons/battery.svg").as_slice()),
             "icons/battery-charging.svg" => {

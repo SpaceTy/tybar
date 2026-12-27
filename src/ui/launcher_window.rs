@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, rgb, rgba, Context, FocusHandle, KeyDownEvent, MouseButton, MouseUpEvent, Render,
+    div, img, px, rgba, Context, FocusHandle, KeyDownEvent, MouseButton, MouseUpEvent, Render,
     Subscription, Window,
 };
 
@@ -273,9 +273,9 @@ impl Render for LauncherWidget {
             self.query.clone()
         };
         let search_color = if self.query.is_empty() {
-            rgba(0xffffff66)
+            crate::config::text_color_alpha(0x66)
         } else {
-            rgba(0xffffffff)
+            crate::config::text_color()
         };
 
         let mut list = div().flex().flex_col().w_full().flex_1().overflow_hidden();
@@ -289,19 +289,19 @@ impl Render for LauncherWidget {
                     .items_center()
                     .justify_center()
                     .text_size(px(13.))
-                    .text_color(rgba(0xffffff80))
+                    .text_color(crate::config::text_color_alpha(0x80))
                     .child("No results"),
             );
         } else {
             for (idx, app) in visible_items {
                 let is_selected = idx == self.selected_idx;
                 let bg = if is_selected {
-                    rgba(0xffffff0f)
+                    crate::config::text_color_alpha(0x0f)
                 } else {
                     rgba(0x00000000)
                 };
                 let border_left = if is_selected {
-                    rgba(0xffffffff)
+                    crate::config::text_color()
                 } else {
                     rgba(0x00000000)
                 };
@@ -326,7 +326,7 @@ impl Render for LauncherWidget {
                         .border_l_2()
                         .border_color(border_left)
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff0a)))
+                        .hover(|s| s.bg(crate::config::text_color_alpha(0x0a)))
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseUpEvent, window, cx| {
@@ -360,7 +360,7 @@ impl Render for LauncherWidget {
                                 .child(
                                     div()
                                         .text_size(px(13.))
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(crate::config::text_color())
                                         .truncate()
                                         .child(app_name),
                                 )
@@ -368,7 +368,7 @@ impl Render for LauncherWidget {
                                     el.child(
                                         div()
                                             .text_size(px(10.))
-                                            .text_color(rgba(0xffffff99))
+                                            .text_color(crate::config::text_color_alpha(0x99))
                                             .truncate()
                                             .child(subtext),
                                     )
@@ -392,8 +392,8 @@ impl Render for LauncherWidget {
                         .flex_col()
                         .gap(px(LAUNCHER_GAP)),
                 )
-                .bg(rgba(0x000000ff))
-                .text_color(rgb(0xffffff))
+                .bg(crate::config::theme_color())
+                .text_color(crate::config::text_color())
                 .on_key_down(cx.listener(Self::handle_key_down)),
             cx,
             |w| &mut w.popup,
@@ -407,9 +407,9 @@ impl Render for LauncherWidget {
                     .flex_row()
                     .items_center()
                     .rounded(px(10.))
-                    .bg(rgba(0xffffff08))
+                    .bg(crate::config::text_color_alpha(0x08))
                     .border_1()
-                    .border_color(rgba(0xffffff0f))
+                    .border_color(crate::config::text_color_alpha(0x0f))
                     .text_size(px(13.))
                     .text_color(search_color)
                     .when(self.query.is_empty(), |el| {
@@ -418,7 +418,7 @@ impl Render for LauncherWidget {
                                 .w(px(1.5))
                                 .h(px(16.))
                                 .mr(px(1.))
-                                .when(self.cursor_visible, |c| c.bg(rgb(0xffffff))),
+                                .when(self.cursor_visible, |c| c.bg(crate::config::text_color())),
                         )
                         .child(search_text.clone())
                     })
@@ -428,7 +428,7 @@ impl Render for LauncherWidget {
                                 .w(px(1.5))
                                 .h(px(16.))
                                 .ml(px(1.))
-                                .when(self.cursor_visible, |c| c.bg(rgb(0xffffff))),
+                                .when(self.cursor_visible, |c| c.bg(crate::config::text_color())),
                         )
                     }),
             )
@@ -436,7 +436,7 @@ impl Render for LauncherWidget {
                 div()
                     .w_full()
                     .h(px(LAUNCHER_DIVIDER_HEIGHT))
-                    .bg(rgba(0xffffff33)),
+                    .bg(crate::config::text_color_alpha(0x33)),
             )
             .child(list);
 

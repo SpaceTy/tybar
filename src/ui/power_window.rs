@@ -2,7 +2,7 @@ use std::process::Command;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, rgba, svg, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
+    div, px, svg, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Render, Subscription, Window,
 };
 
@@ -185,7 +185,7 @@ impl PowerWidget {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pct = value.clamp(0.0, 100.0);
-        let fill_color = rgb(0x3584e4);
+        let fill_color = crate::config::slider_color();
         let (track_left, track_right) = Self::slider_x_bounds();
         let track_width = (track_right - track_left).max(1.0);
         let thumb_offset = ((pct / 100.0) as f32 * (track_width - THUMB_SIZE)).max(0.0);
@@ -208,7 +208,7 @@ impl PowerWidget {
                         svg()
                             .path(icon_path)
                             .size(px(20.))
-                            .text_color(rgb(0xffffff)),
+                            .text_color(crate::config::text_color()),
                     ),
             )
             .child(
@@ -220,7 +220,7 @@ impl PowerWidget {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(crate::config::text_color())
                             .child(title),
                     )
                     .child(
@@ -246,7 +246,7 @@ impl PowerWidget {
                                     .w_full()
                                     .h(px(TRACK_HEIGHT))
                                     .rounded_full()
-                                    .bg(rgba(0xffffff33))
+                                    .bg(crate::config::text_color_alpha(0x33))
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -263,9 +263,9 @@ impl PowerWidget {
                                     .top(px(2.))
                                     .size(px(THUMB_SIZE))
                                     .rounded_full()
-                                    .bg(rgb(0x8a8a8e))
+                                    .bg(crate::config::text_color())
                                     .border_1()
-                                    .border_color(rgba(0xffffff40)),
+                                    .border_color(crate::config::text_color_alpha(0x40)),
                             ),
                     ),
             )
@@ -290,9 +290,9 @@ impl PowerWidget {
             .gap(px(6.))
             .rounded_xl()
             .cursor_pointer()
-            .bg(rgba(0xffffff12))
-            .hover(|style| style.bg(rgba(0xffffff24)))
-            .active(|style| style.bg(rgba(0xffffff33)))
+            .bg(crate::config::text_color_alpha(0x12))
+            .hover(|style| style.bg(crate::config::text_color_alpha(0x24)))
+            .active(|style| style.bg(crate::config::text_color_alpha(0x33)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event: &MouseDownEvent, _window, _cx| {
@@ -307,13 +307,13 @@ impl PowerWidget {
                 svg()
                     .path(icon_path)
                     .size(px(18.))
-                    .text_color(rgb(0xffffff)),
+                    .text_color(crate::config::text_color()),
             )
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(0xffffffd9))
+                    .text_color(crate::config::text_color_alpha(0xd9))
                     .child(label),
             )
     }
@@ -378,8 +378,8 @@ impl Render for PowerWidget {
                     .gap(px(POWER_GAP))
                     .p(px(POWER_PADDING)),
             )
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
+            .bg(crate::config::theme_color())
+            .text_color(crate::config::text_color())
             .text_sm()
             .on_mouse_down(
                 MouseButton::Left,
@@ -426,7 +426,7 @@ impl Render for PowerWidget {
                     cx,
                 ))
             })
-            .child(div().w_full().h(px(DIVIDER_HEIGHT)).bg(rgba(0xffffff22)))
+            .child(div().w_full().h(px(DIVIDER_HEIGHT)).bg(crate::config::text_color_alpha(0x22)))
             .child(self.render_power_actions(cx));
 
         self.popup.wrap_panel(

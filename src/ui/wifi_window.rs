@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, rgba, svg, App, ClickEvent, Context, FontWeight, Render, Subscription, Window};
+use gpui::{div, px, rgb, svg, App, ClickEvent, Context, FontWeight, Render, Subscription, Window};
 
 use crate::ui::device_row::render_switch;
 use crate::ui::popup::{
@@ -48,16 +48,16 @@ fn render_network_row(
         .gap(px(8.))
         .px(px(8.))
         .rounded_sm()
-        .hover(|style| style.bg(rgba(0xffffff1a)))
+        .hover(|style| style.bg(crate::config::text_color_alpha(0x1a)))
         .child(
             svg()
                 .path("icons/wifi.svg")
                 .size(px(16.))
                 .flex_none()
                 .text_color(if network.connected {
-                    rgb(0x2ecc71)
+                    crate::config::success_color()
                 } else {
-                    rgb(0xffffff)
+                    crate::config::text_color()
                 }),
         )
         .child(
@@ -77,7 +77,7 @@ fn render_network_row(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(0xffffffb3))
+                        .text_color(crate::config::text_color_alpha(0xb3))
                         .truncate()
                         .child(subtitle),
                 ),
@@ -272,6 +272,11 @@ impl WifiWidget {
     }
 
     fn set_network_connected(&mut self, ssid: String, connect: bool, cx: &mut Context<Self>) {
+        // Cancel any in-flight refresh so stale results cannot revert this toggle.
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        let gen = self.refresh_gen;
+        self.refreshing = false;
+
         for network in &mut self.networks {
             if network.ssid == ssid {
                 network.connected = connect;
@@ -279,19 +284,32 @@ impl WifiWidget {
                 network.connected = false;
             }
         }
+        self.networks.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| b.signal.cmp(&a.signal))
+                .then_with(|| a.ssid.cmp(&b.ssid))
+        });
         cx.notify();
 
         let _service = self.wifi_service.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, networks, actual_enabled) = cx
                 .background_executor()
                 .spawn(async move {
                     let service = WifiService::new();
-                    if connect {
+                    let result = if connect {
                         service.connect(&ssid)
                     } else {
                         service.disconnect(&ssid)
-                    }
+                    };
+                    let enabled = service.is_enabled();
+                    let networks = if enabled {
+                        service.get_networks()
+                    } else {
+                        Vec::new()
+                    };
+                    (result, networks, enabled)
                 })
                 .await;
 
@@ -299,14 +317,27 @@ impl WifiWidget {
                 eprintln!("Failed to change Wi-Fi connection: {error:#}");
             }
 
-            let _ = this.update(cx, |this, cx| this.refresh_networks(cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.refresh_gen != gen {
+                    return;
+                }
+                if this.networks != networks {
+                    this.networks = networks;
+                    this.cached_target_size = None;
+                }
+                this.enabled = actual_enabled;
+                this.last_updated = Instant::now();
+                this.last_elapsed_label = "0".to_string();
+                this.refreshing = false;
+                cx.notify();
+            });
         })
         .detach();
     }
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let icon_color = if self.enabled {
-            rgb(0xffffff)
+            crate::config::text_color()
         } else {
             rgb(0x666666)
         };
@@ -391,7 +422,7 @@ impl WifiWidget {
                         .flex()
                         .items_center()
                         .px(px(8.))
-                        .text_color(rgba(0xffffffb3))
+                        .text_color(crate::config::text_color_alpha(0xb3))
                         .child(if self.enabled {
                             "No networks found"
                         } else {
@@ -429,14 +460,14 @@ impl Render for WifiWidget {
                         .gap(px(WIFI_GAP))
                         .p(px(WIFI_PADDING)),
                 )
-                .bg(rgba(0x000000ff))
-                .text_color(rgb(0xffffff))
+                .bg(crate::config::theme_color())
+                .text_color(crate::config::text_color())
                 .text_sm(),
             cx,
             |w| &mut w.popup,
         )
         .child(self.render_header(cx))
-        .child(div().h(px(WIFI_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
+        .child(div().h(px(WIFI_DIVIDER_HEIGHT)).w_full().bg(crate::config::text_color_alpha(0x33)))
         .child(self.render_network_list(cx));
 
         self.popup.wrap_panel(

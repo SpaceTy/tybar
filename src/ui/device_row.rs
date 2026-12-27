@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, Rgba, Window,
+    div, px, svg, AnyElement, ClickEvent, FontWeight, Rgba, Window,
 };
 
 use crate::bluetooth::BluetoothDevice;
@@ -23,9 +23,9 @@ pub fn device_icon_path(icon_name: &str) -> &'static str {
 
 pub fn render_switch(checked: bool) -> impl IntoElement {
     let track_color: Rgba = if checked {
-        rgb(0x3b82f6)
+        crate::config::switch_color()
     } else {
-        rgba(0xffffff33)
+        crate::config::text_color_alpha(0x33)
     };
     let knob_margin = if checked { px(20.) } else { px(2.) };
 
@@ -41,7 +41,7 @@ pub fn render_switch(checked: bool) -> impl IntoElement {
             div()
                 .size(px(16.))
                 .rounded_full()
-                .bg(rgb(0xffffff))
+                .bg(crate::config::text_color())
                 .ml(knob_margin),
         )
 }
@@ -67,8 +67,8 @@ pub fn render_device_row(
             .px(px(8.))
             .py(px(3.))
             .rounded_sm()
-            .bg(rgba(0xffffff1a))
-            .hover(|style| style.bg(rgba(0xffffff33)))
+            .bg(crate::config::text_color_alpha(0x1a))
+            .hover(|style| style.bg(crate::config::text_color_alpha(0x33)))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
             .text_sm()
@@ -86,13 +86,13 @@ pub fn render_device_row(
         .gap(px(8.))
         .px(px(8.))
         .rounded_sm()
-        .hover(|style| style.bg(rgba(0xffffff1a)))
+        .hover(|style| style.bg(crate::config::text_color_alpha(0x1a)))
         .child(
             svg()
                 .path(device_icon_path(&icon_name))
                 .size(px(16.))
                 .flex_none()
-                .text_color(rgb(0xffffff)),
+                .text_color(crate::config::text_color()),
         )
         .child(
             div()
@@ -111,7 +111,7 @@ pub fn render_device_row(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(0xffffffb3))
+                        .text_color(crate::config::text_color_alpha(0xb3))
                         .truncate()
                         .child(address.to_string()),
                 ),

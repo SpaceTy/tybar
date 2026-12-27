@@ -390,7 +390,7 @@ impl HardwareWidget {
             .px(px(1.))
             .rounded(px(8.))
             .bg(if is_hovered {
-                rgba(0xffffff14)
+                crate::config::text_color_alpha(0x14)
             } else {
                 rgba(0x00000000)
             })
@@ -427,7 +427,7 @@ impl HardwareWidget {
                                     -PI / 2.0,
                                     2.0 * PI,
                                     4.5,
-                                    rgba(0xffffff1f),
+                                    crate::config::text_color_alpha(0x1f),
                                     window,
                                 );
                                 draw_radial_history(center, radius, &radial_history, accent, window);
@@ -449,7 +449,7 @@ impl HardwareWidget {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(crate::config::text_color())
                             .child(value_text),
                     ),
             )
@@ -487,7 +487,7 @@ impl HardwareWidget {
             .pl(px(10.))
             .pr(px(6.))
             .border_r_1()
-            .border_color(rgba(0xffffff1a))
+            .border_color(crate::config::text_color_alpha(0x1a))
             .child(
                 div()
                     .flex()
@@ -603,7 +603,7 @@ impl Render for HardwareWidget {
                         },
                         format!("{}%", self.stats.cpu_pct),
                         self.stats.cpu_pct,
-                        rgb(0x89b4fa),
+                        crate::config::accent_color(),
                         self.history.cpu.clone(),
                         cx,
                     ))
@@ -617,7 +617,7 @@ impl Render for HardwareWidget {
                         },
                         format!("{}%", self.stats.mem_pct),
                         self.stats.mem_pct,
-                        rgb(0xcba6f7),
+                        crate::config::secondary_accent_color(),
                         self.history.mem.clone(),
                         cx,
                     )),
@@ -633,7 +633,7 @@ impl Render for HardwareWidget {
                         "Disk".to_string(),
                         format!("{}%", self.stats.disk_pct),
                         self.stats.disk_pct,
-                        rgb(0x94e2d5),
+                        crate::config::disk_color(),
                         Arc::new(Vec::new()),
                         cx,
                     ))
@@ -643,7 +643,7 @@ impl Render for HardwareWidget {
                         "Power".to_string(),
                         power_text,
                         power_pct,
-                        rgb(0xf9e2af),
+                        crate::config::power_color(),
                         self.history.power.clone(),
                         cx,
                     )),
@@ -664,8 +664,8 @@ impl Render for HardwareWidget {
                         .justify_end()
                         .items_stretch(),
                 )
-                .bg(rgba(0x000000ff))
-                .text_color(rgb(0xffffff)),
+                .bg(crate::config::theme_color())
+                .text_color(crate::config::text_color()),
             cx,
             |w| &mut w.popup,
         )

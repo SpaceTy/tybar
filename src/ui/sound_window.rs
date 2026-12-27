@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, rgba, svg, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    div, px, svg, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Render, Subscription, Window,
 };
 
@@ -280,9 +280,9 @@ impl SoundWidget {
     ) -> impl IntoElement {
         let pct = value.clamp(0.0, 100.0);
         let fill_color = if muted {
-            rgba(0xffffff4d)
+            crate::config::text_color_alpha(0x4d)
         } else {
-            rgb(0x3584e4)
+            crate::config::slider_color()
         };
         let (track_left, track_right) = Self::slider_x_bounds();
         let track_width = (track_right - track_left).max(1.0);
@@ -314,7 +314,7 @@ impl SoundWidget {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0xffffff1a)))
+                    .hover(|style| style.bg(crate::config::text_color_alpha(0x1a)))
                     .active(|style| style.opacity(0.7))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -331,9 +331,9 @@ impl SoundWidget {
                             .path(icon_path)
                             .size(px(20.))
                             .text_color(if muted {
-                                rgb(0xf38ba8)
+                                crate::config::danger_color()
                             } else {
-                                rgb(0xffffff)
+                                crate::config::text_color()
                             }),
                     ),
             )
@@ -352,16 +352,16 @@ impl SoundWidget {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(crate::config::text_color())
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(if muted {
-                                        rgb(0xf38ba8)
+                                        crate::config::danger_color()
                                     } else {
-                                        rgba(0xffffffaa)
+                                        crate::config::text_color_alpha(0xaa)
                                     })
                                     .child(status_label),
                             ),
@@ -389,7 +389,7 @@ impl SoundWidget {
                                     .w_full()
                                     .h(px(TRACK_HEIGHT))
                                     .rounded_full()
-                                    .bg(rgba(0xffffff33))
+                                    .bg(crate::config::text_color_alpha(0x33))
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -406,9 +406,9 @@ impl SoundWidget {
                                     .top(px(2.))
                                     .size(px(THUMB_SIZE))
                                     .rounded_full()
-                                    .bg(rgb(0x8a8a8e))
+                                    .bg(crate::config::text_color())
                                     .border_1()
-                                    .border_color(rgba(0xffffff40)),
+                                    .border_color(crate::config::text_color_alpha(0x40)),
                             ),
                     ),
             )
@@ -434,7 +434,7 @@ impl SoundWidget {
                     .items_center()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(0xffffff80))
+                    .text_color(crate::config::text_color_alpha(0x80))
                     .child(title),
             );
 
@@ -453,8 +453,8 @@ impl SoundWidget {
                     .items_center()
                     .gap(px(8.))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0xffffff14)))
-                    .when(is_default, |el| el.bg(rgba(0x3584e426)))
+                    .hover(|style| style.bg(crate::config::text_color_alpha(0x14)))
+                    .when(is_default, |el| el.bg(crate::config::switch_color_alpha(0x26)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
@@ -471,9 +471,9 @@ impl SoundWidget {
                             .size(px(8.))
                             .rounded_full()
                             .bg(if is_default {
-                                rgb(0x3584e4)
+                                crate::config::switch_color()
                             } else {
-                                rgba(0xffffff33)
+                                crate::config::text_color_alpha(0x33)
                             }),
                     )
                     .child(
@@ -481,9 +481,9 @@ impl SoundWidget {
                             .flex_1()
                             .truncate()
                             .text_color(if is_default {
-                                rgb(0xffffff)
+                                crate::config::text_color()
                             } else {
-                                rgba(0xffffffcc)
+                                crate::config::text_color_alpha(0xcc)
                             })
                             .child(desc),
                     ),
@@ -529,8 +529,8 @@ impl Render for SoundWidget {
                     .gap(px(SOUND_GAP))
                     .p(px(SOUND_PADDING)),
             )
-            .bg(rgba(0x000000ff))
-            .text_color(rgb(0xffffff))
+            .bg(crate::config::theme_color())
+            .text_color(crate::config::text_color())
             .text_sm()
             .on_mouse_down(
                 MouseButton::Left,
@@ -578,7 +578,7 @@ impl Render for SoundWidget {
                 cx,
             ))
             .when(sink_count > 0, |el| {
-                el.child(div().h(px(SOUND_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
+                el.child(div().h(px(SOUND_DIVIDER_HEIGHT)).w_full().bg(crate::config::text_color_alpha(0x33)))
                     .child(self.render_device_section(
                         "sink-device",
                         "Output Device",
@@ -588,7 +588,7 @@ impl Render for SoundWidget {
                     ))
             })
             .when(source_count > 0, |el| {
-                el.child(div().h(px(SOUND_DIVIDER_HEIGHT)).w_full().bg(rgba(0xffffff33)))
+                el.child(div().h(px(SOUND_DIVIDER_HEIGHT)).w_full().bg(crate::config::text_color_alpha(0x33)))
                     .child(self.render_device_section(
                         "source-device",
                         "Input Device",
