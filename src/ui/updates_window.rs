@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, rgba, svg, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Render,
-    Subscription, Window,
+    div, px, rgb, rgba, svg, AnimationExt, Context, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, Render, Subscription, Window,
 };
 
 use crate::ui::popup::{header_icon_button, PopupCorners, PopupLifecycle};
@@ -1157,6 +1157,24 @@ impl Render for UpdatesWidget {
         .when_some(action_row, |el, row| el.child(row))
         .child(divider)
         .child(list_section);
+
+        // Blink the whole updates menu while pacman is waiting for a Yes/No answer,
+        // stopping as soon as the user responds.
+        let panel = if is_awaiting_confirm {
+            panel
+                .with_animation(
+                    "updates-confirm-blink",
+                    gpui::Animation::new(Duration::from_millis(800)).repeat(),
+                    |el, delta| {
+                        let wave = (delta * std::f32::consts::TAU).sin();
+                        let opacity = 0.6 + 0.4 * (0.5 + 0.5 * wave);
+                        el.opacity(opacity)
+                    },
+                )
+                .into_any_element()
+        } else {
+            panel.into_any_element()
+        };
 
         self.popup
             .wrap_panel("updates-widget-body", self.window_height, panel)

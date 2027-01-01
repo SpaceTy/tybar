@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, size, svg, Context, FontWeight, MouseButton, Render, Subscription, Window,
+    div, px, svg, Context, FontWeight, MouseButton, Render, Subscription, Window,
 };
 
 use crate::recorder::{
@@ -11,7 +11,7 @@ use crate::recorder::{
     prompt_save_path, recording_status, save_config, save_recording_to, start_recording,
     stop_recording, MonitorInfo, RecorderConfig,
 };
-use crate::ui::popup::{PopupCorners, PopupLifecycle};
+use crate::ui::popup::{PopupCorners, PopupLifecycle, ResizeAnimator};
 
 pub const RECORDING_WIDGET_WIDTH: f32 = 300.0;
 pub const RECORDING_PADDING: f32 = 14.0;
@@ -81,6 +81,7 @@ pub struct RecordingWidget {
     busy: bool,
     max_height: f32,
     widget_height: f32,
+    resize: ResizeAnimator,
     popup: PopupLifecycle,
     _subscriptions: Vec<Subscription>,
 }
@@ -124,20 +125,26 @@ impl RecordingWidget {
             busy: false,
             max_height,
             widget_height,
+            resize: ResizeAnimator::default(),
             popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
 
+        this.popup.prepare_open(window, cx, |w| &mut w.popup);
         this._subscriptions
             .push(PopupLifecycle::observe_activation(window, cx, |w| {
                 &mut w.popup
             }));
 
         if is_recording {
-            this.spawn_status_ticker(window.window_handle(), cx);
+            this.spawn_status_ticker(cx);
         }
 
         this
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.popup.is_closing()
     }
 
     pub fn start_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -155,7 +162,7 @@ impl RecordingWidget {
         cx.notify();
     }
 
-    fn spawn_status_ticker(&self, win_handle: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+    fn spawn_status_ticker(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -175,15 +182,9 @@ impl RecordingWidget {
                                 true
                             }
                             None => {
-                                let was = this.is_recording;
                                 this.is_recording = false;
                                 this.elapsed = Duration::ZERO;
                                 this.last_path = last_recording_path();
-                                if was {
-                                    let _ = win_handle.update(cx, |_, window, _cx| {
-                                        this.sync_height(window);
-                                    });
-                                }
                                 cx.notify();
                                 false
                             }
@@ -198,24 +199,7 @@ impl RecordingWidget {
         .detach();
     }
 
-    fn sync_height(&mut self, window: &mut Window) {
-        if self.popup.is_closing() {
-            return;
-        }
-        let target_h = recording_widget_height(
-            self.is_recording,
-            self.error_message.is_some(),
-            self.last_path.is_some(),
-            self.max_height,
-        );
-        if (target_h - self.widget_height).abs() > 0.5 {
-            self.widget_height = target_h;
-            let extra_w = self.popup.corners.extra_width();
-            window.resize(size(px(RECORDING_WIDGET_WIDTH + extra_w), px(target_h)));
-        }
-    }
-
-    fn toggle_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_recording(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -223,7 +207,6 @@ impl RecordingWidget {
         if self.is_recording {
             self.busy = true;
             cx.notify();
-            let win_handle = window.window_handle();
             cx.spawn(async move |this, cx| {
                 let res = cx
                     .background_executor()
@@ -262,9 +245,6 @@ impl RecordingWidget {
                             this.error_message = Some(e);
                         }
                     }
-                    let _ = win_handle.update(cx, |_, window, _cx| {
-                        this.sync_height(window);
-                    });
                     cx.notify();
                 });
             })
@@ -272,7 +252,6 @@ impl RecordingWidget {
         } else {
             let cfg = self.config.clone();
             let is_region = cfg.target == "region";
-            let win_handle = window.window_handle();
             if is_region {
                 self.busy = true;
             } else {
@@ -282,7 +261,6 @@ impl RecordingWidget {
                 self.is_recording = true;
                 self.elapsed = Duration::ZERO;
                 self.active_target_label = cfg.target_label.clone();
-                self.sync_height(window);
             }
             cx.notify();
             cx.spawn(async move |this, cx| {
@@ -298,19 +276,13 @@ impl RecordingWidget {
                                 this.is_recording = true;
                                 this.elapsed = Duration::ZERO;
                                 this.active_target_label = this.config.target_label.clone();
-                                let _ = win_handle.update(cx, |_, window, _cx| {
-                                    this.sync_height(window);
-                                });
                             }
-                            this.spawn_status_ticker(win_handle, cx);
+                            this.spawn_status_ticker(cx);
                         }
                         Err(e) => {
                             this.is_recording = false;
                             this.elapsed = Duration::ZERO;
                             this.error_message = Some(e);
-                            let _ = win_handle.update(cx, |_, window, _cx| {
-                                this.sync_height(window);
-                            });
                         }
                     }
                     cx.notify();
@@ -379,7 +351,18 @@ impl RecordingWidget {
 }
 
 impl Render for RecordingWidget {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.popup.is_closing() {
+            let target_h = recording_widget_height(
+                self.is_recording,
+                self.error_message.is_some(),
+                self.last_path.is_some(),
+                self.max_height,
+            );
+            self.widget_height = target_h;
+            let full_w = RECORDING_WIDGET_WIDTH + self.popup.corners.extra_width();
+            self.resize.tick(full_w, target_h, window, cx);
+        }
         let widget_height = self.widget_height;
 
         let header = div()

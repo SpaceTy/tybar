@@ -196,6 +196,7 @@ pub struct TopBar {
     clipboard_pending_toggle: Option<bool>,
     clipboard_items: Vec<crate::clipboard::ClipboardEntry>,
     recording_window: Option<WindowHandle<RecordingWidget>>,
+    recording_pending_toggle: Option<bool>,
     new_downloads: Arc<Mutex<HashSet<PathBuf>>>,
     quickfiles_shake_gen: u64,
     updates_window: Option<WindowHandle<UpdatesWidget>>,
@@ -263,6 +264,7 @@ impl TopBar {
             clipboard_pending_toggle: None,
             clipboard_items: Vec::new(),
             recording_window: None,
+            recording_pending_toggle: None,
             new_downloads: Arc::new(Mutex::new(HashSet::new())),
             quickfiles_shake_gen: 0,
             updates_window: None,
@@ -910,7 +912,7 @@ impl TopBar {
                                     bar_dirty = true;
                                 }
                             }
-                            if this.updates_window.is_none() && guard.needs_attention() {
+                            if guard.needs_attention() {
                                 bar_dirty = true;
                             }
                         }
@@ -1099,7 +1101,14 @@ impl TopBar {
             }
             PopupKind::Recording => {
                 if let Some(h) = &self.recording_window {
-                    if h.update(cx, |_, _, cx| cx.notify()).is_ok() {
+                    if h.update(cx, |w, _, cx| {
+                        if w.is_open() {
+                            cx.notify();
+                        }
+                        w.is_open()
+                    })
+                    .unwrap_or(false)
+                    {
                         return true;
                     }
                     self.recording_window = None;
@@ -1909,9 +1918,23 @@ impl TopBar {
         event: Option<&MouseDownEvent>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(handle) = self.recording_window.take() {
-            let _ = handle.update(cx, |w, window, cx| w.start_close(window, cx));
+        if let Some(toggle) = &mut self.recording_pending_toggle {
+            *toggle = !*toggle;
             return;
+        }
+
+        if let Some(handle) = self.recording_window.take() {
+            match handle.update(cx, |widget, window, cx| {
+                if widget.is_open() {
+                    widget.start_close(window, cx);
+                    true
+                } else {
+                    false
+                }
+            }) {
+                Ok(true) => return,
+                Ok(false) | Err(_) => {}
+            }
         }
 
         let right_distance = if let Some(ev) = event {
@@ -1950,6 +1973,7 @@ impl TopBar {
             is_resizable: false,
         };
         let options = build_popup_window_options(cx, spec);
+        self.recording_pending_toggle = Some(false);
         let open_task = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 RecordingWidget::new(
@@ -1964,8 +1988,12 @@ impl TopBar {
         });
         cx.spawn(async move |this, cx| {
             let handle = open_task.await.ok();
-            let _ = this.update(cx, |this, _cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.recording_window = handle;
+                let pending = this.recording_pending_toggle.take();
+                if handle.is_some() && pending == Some(true) {
+                    this.toggle_recording_widget_at(None, cx);
+                }
             });
             let Some(handle) = handle else {
                 return;
@@ -2770,8 +2798,7 @@ impl Render for TopBar {
         }
 
         // Right: updates (blue icon, white text — blinks when pacman awaits Yes/No)
-        let updates_alerting = self.updates_window.is_none()
-            && self.updates_state.lock().unwrap().needs_attention();
+        let updates_alerting = self.updates_state.lock().unwrap().needs_attention();
         let updates_base = self
             .module_pill(
                 "updates",
