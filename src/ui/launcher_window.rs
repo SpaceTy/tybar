@@ -68,17 +68,8 @@ pub fn launcher_widget_width_with_system(
                 FontWeight::NORMAL,
                 text_system,
             );
-            let sub_w = if app.subtext.is_empty() {
-                0.0
-            } else {
-                crate::measure_text_width_with_system(
-                    &app.subtext,
-                    10.0,
-                    FontWeight::NORMAL,
-                    text_system,
-                )
-            };
-            ROW_CHROME + name_w.max(sub_w)
+            // Ignore the subtext (description): it truncates to fit the row.
+            ROW_CHROME + name_w
         })
         .fold(LAUNCHER_MIN_WIDTH, f32::max);
 
@@ -406,6 +397,7 @@ impl Render for LauncherWidget {
             .flex_col()
             .w_full()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden();
 
@@ -445,6 +437,8 @@ impl Render for LauncherWidget {
                     div()
                         .id(("launcher-row", idx))
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .h(px(LAUNCHER_ROW_HEIGHT))
                         .flex_none()
                         .px(px(12.))
@@ -492,15 +486,21 @@ impl Render for LauncherWidget {
                                     div()
                                         .text_size(px(13.))
                                         .text_color(crate::config::text_color())
+                                        .w_full()
                                         .truncate()
                                         .child(app_name),
                                 )
                                 .when(!subtext.is_empty(), |el| {
                                     el.child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .pr(px(4.))
                                             .text_size(px(10.))
                                             .text_color(crate::config::text_color_alpha(0x99))
-                                            .truncate()
                                             .child(subtext),
                                     )
                                 }),
@@ -517,6 +517,7 @@ impl Render for LauncherWidget {
                         .id("launcher-panel")
                         .track_focus(&self.focus_handle)
                         .w_full()
+                        .min_w_0()
                         .h_full()
                         .p(px(LAUNCHER_PADDING))
                         .flex()

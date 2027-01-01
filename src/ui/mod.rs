@@ -305,6 +305,7 @@ pub fn wrap_widget_animation_with_popup_corners(
                 };
                 let static_body = div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .relative()
                     .top(relative(-(1.0 - travel_ratio)))
@@ -339,8 +340,13 @@ pub fn wrap_widget_animation_with_popup_corners(
                                 .text_color(crate::config::theme_color()),
                         )
                     };
-                    let static_body =
-                        div().flex_1().h_full().relative().top(relative(0.0)).child(body);
+                    let static_body = div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .relative()
+                        .top(relative(0.0))
+                        .child(body);
                     return div()
                         .size_full()
                         .overflow_hidden()
@@ -430,6 +436,7 @@ pub fn wrap_widget_animation_with_popup_corners(
     let body_anim = animation.clone();
     let animated_body = div()
         .flex_1()
+        .min_w_0()
         .h_full()
         .relative()
         .with_animation(
