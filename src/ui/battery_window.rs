@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{canvas, div, point, px, rgb, svg, Context, FontWeight, PathBuilder, Render, Subscription, Window};
+use gpui::{
+    canvas, div, point, px, svg, Context, FontWeight, PathBuilder, Render, Subscription, Window,
+};
 
 use crate::battery::{now_unix_secs, BatterySample};
-use crate::ui::popup::{PopupCorners, PopupLifecycle};
+use crate::ui::popup::{PopupCorners, PopupLifecycle, PopupWidget};
 
 pub const BATTERY_WIDGET_WIDTH: f32 = 340.0;
 const PADDING: f32 = 12.0;
@@ -27,13 +29,17 @@ pub struct BatteryWidget {
     _subscriptions: Vec<Subscription>,
 }
 
+impl PopupWidget for BatteryWidget {
+    fn popup_mut(&mut self) -> &mut PopupLifecycle {
+        &mut self.popup
+    }
+}
+
 fn battery_color(pct: u32, charging: bool, plugged: bool) -> gpui::Rgba {
     if charging || plugged {
         crate::config::success_color()
     } else if pct <= 20 {
         crate::config::danger_color()
-    } else if pct <= 40 {
-        rgb(0xfab387)
     } else if pct <= 60 {
         crate::config::power_color()
     } else {
@@ -59,12 +65,8 @@ impl BatteryWidget {
             popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
-
         this._subscriptions
-            .push(PopupLifecycle::observe_activation(window, cx, |w| {
-                &mut w.popup
-            }));
-
+            .push(PopupLifecycle::observe::<Self>(window, cx));
         this
     }
 
@@ -95,7 +97,6 @@ impl BatteryWidget {
                         let plot_w = (w - pad_x * 2.0).max(1.0);
                         let plot_h = (h - pad_y * 2.0).max(1.0);
 
-                        // Horizontal grid lines at 0%, 50%, 100% (batched into one path)
                         let mut grid = PathBuilder::stroke(px(1.0));
                         for level in [0.0_f32, 0.5, 1.0] {
                             let y = bounds.origin.y + px(pad_y + (1.0 - level) * plot_h);
@@ -152,7 +153,11 @@ impl Render for BatteryWidget {
         } else {
             "icons/battery.svg"
         };
-        let accent = battery_color(self.battery_pct, self.battery_charging, self.battery_plugged);
+        let accent = battery_color(
+            self.battery_pct,
+            self.battery_charging,
+            self.battery_plugged,
+        );
         let status_label = if self.battery_charging {
             "Charging"
         } else if self.battery_plugged {
@@ -161,25 +166,11 @@ impl Render for BatteryWidget {
             "Last 24h"
         };
 
-        let body = PopupLifecycle::attach_swipe_handlers(
-            self.popup
-                .corners
-                .apply_bottom_rounding(
-                    div()
-                        .id("battery-widget-root")
-                        .w_full()
-                        .h_full()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .p(px(PADDING))
-                        .gap(px(GAP)),
-                )
-                .bg(crate::config::theme_color())
-                .text_color(crate::config::text_color()),
-            cx,
-            |w| &mut w.popup,
-        )
+        let body = self
+            .popup
+            .panel_body("battery-widget-root", cx)
+            .p(px(PADDING))
+            .gap(px(GAP))
             .child(
                 div()
                     .h(px(HEADER_HEIGHT))

@@ -1,0 +1,8 @@
+[Unit]
+Description=Tybar screen sharing for Niri
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.tybar_cast
+ExecStart=/usr/lib/tybar-cast

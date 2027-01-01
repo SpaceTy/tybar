@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.tybar-input
+Exec=/usr/lib/tybar-input-portal
+SystemdService=tybar-input-portal.service

@@ -108,3 +108,18 @@ pub fn launch_application(app: &AppEntry, query: &str) {
         .stderr(Stdio::null())
         .spawn();
 }
+
+pub fn portal_apps(ids: Vec<String>) -> Vec<std::sync::Arc<AppEntry>> {
+    ids.into_iter()
+        .map(|identifier| {
+            std::sync::Arc::new(AppEntry {
+                name: identifier.clone(),
+                identifier,
+                subtext: String::new(),
+                icon_path: None,
+                provider: String::new(),
+                action: String::new(),
+            })
+        })
+        .collect()
+}

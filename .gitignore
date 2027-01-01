@@ -40,3 +40,8 @@ Cargo.lock
 
 # OS
 Thumbs.db
+
+/vendor/niri-input-portal/target/
+!/vendor/niri-input-portal/Cargo.lock
+/vendor/tybar-screencast/target/
+!/vendor/tybar-screencast/Cargo.lock

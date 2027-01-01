@@ -27,13 +27,18 @@ optdepends=(
   'bluez: Bluetooth device management'
   'brightnessctl: screen and keyboard backlight controls'
   'elephant: application launcher backend'
+  'grim: screenshots'
+  'wf-recorder: display previews without Niri ScreenCast'
+  'gst-plugin-pipewire: window previews'
+  'gst-plugins-base: convert preview frames'
   'libnotify: timer notifications'
   'libpulse: audio volume and device switching (pactl)'
   'networkmanager: Wi-Fi widget (nmcli)'
   'niri: workspace and keyboard layout integration'
   'pacman-contrib: Arch updates widget (checkupdates)'
   'wireplumber: audio mute and volume controls (wpctl)'
-  'xdg-desktop-portal: Quickfiles file chooser portal'
+  'xdg-desktop-portal: desktop portals'
+  'xdg-desktop-portal-wlr: screen sharing and screenshots'
 )
 options=('!lto' '!debug')
 
@@ -45,6 +50,8 @@ pkgver() {
 build() {
   cd "$startdir/../.."
   cargo build --release
+  cargo build --locked --manifest-path vendor/niri-input-portal/Cargo.toml --release
+  cargo build --locked --manifest-path vendor/tybar-screencast/Cargo.toml --release
 }
 
 package() {
@@ -63,4 +70,14 @@ package() {
 
   install -Dm644 resources/tybar.portal \
     "$pkgdir/usr/share/xdg-desktop-portal/portals/tybar.portal"
+  install -Dm755 "vendor/niri-input-portal/target/release/niri-input-portal" "$pkgdir/usr/lib/tybar-input-portal"
+  install -Dm755 "vendor/tybar-screencast/target/release/niri-screenshare" "$pkgdir/usr/lib/tybar-cast"
+  install -Dm644 "vendor/niri-input-portal/data/niri-input.portal" "$pkgdir/usr/share/xdg-desktop-portal/portals/tybar-input.portal"
+  install -Dm644 "resources/tybar-cast.portal" "$pkgdir/usr/share/xdg-desktop-portal/portals/tybar-cast.portal"
+  install -Dm644 "vendor/niri-input-portal/data/niri-input-portal.service" "$pkgdir/usr/lib/systemd/user/tybar-input-portal.service"
+  install -Dm644 "resources/tybar-cast.service" "$pkgdir/usr/lib/systemd/user/tybar-cast.service"
+  install -Dm644 "vendor/niri-input-portal/data/org.freedesktop.impl.portal.desktop.niri-input.service" "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.tybar-input.service"
+  install -Dm644 "resources/org.freedesktop.impl.portal.desktop.tybar_cast.service" "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.tybar_cast.service"
+  install -Dm644 "vendor/niri-input-portal/LICENSE" "$pkgdir/usr/share/licenses/tybar/niri-input-portal"
+  install -Dm644 "vendor/tybar-screencast/LICENSE" "$pkgdir/usr/share/licenses/tybar/niri-screenshare"
 }

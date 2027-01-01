@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgba, Context, MouseButton, Render, Subscription, Window};
+use gpui::{div, px, Context, MouseButton, Render, Subscription, Window};
 
+use crate::config::ColorKey;
 use crate::language::{
     find_next_unblocked, layout_name_to_flag, save_blocked_languages, switch_to_layout_index,
     KeyboardLayoutState,
 };
-use crate::ui::popup::{PopupCorners, PopupLifecycle};
+use crate::ui::popup::{PopupCorners, PopupLifecycle, PopupWidget};
 
 pub const LANGUAGE_PADDING: f32 = 12.0;
 pub const LANGUAGE_CIRCLE_SIZE: f32 = 42.0;
@@ -39,6 +40,12 @@ pub struct LanguageWidget {
     _subscriptions: Vec<Subscription>,
 }
 
+impl PopupWidget for LanguageWidget {
+    fn popup_mut(&mut self) -> &mut PopupLifecycle {
+        &mut self.popup
+    }
+}
+
 impl LanguageWidget {
     pub fn new(
         window: &mut Window,
@@ -57,12 +64,8 @@ impl LanguageWidget {
             popup: PopupLifecycle::new(window, corners),
             _subscriptions: Vec::new(),
         };
-
         this._subscriptions
-            .push(PopupLifecycle::observe_activation(window, cx, |w| {
-                &mut w.popup
-            }));
-
+            .push(PopupLifecycle::observe::<Self>(window, cx));
         this
     }
 
@@ -91,12 +94,10 @@ impl LanguageWidget {
         if self.blocked.contains(&name) {
             self.blocked.remove(&name);
         } else {
-            // Keep at least one language unblocked.
             if self.unblocked_count() <= 1 {
                 return;
             }
             self.blocked.insert(name);
-            // If blocking the active layout, switch immediately to the next unblocked one.
             if idx == self.current_idx {
                 let state = KeyboardLayoutState {
                     names: self.layouts.clone(),
@@ -135,7 +136,7 @@ impl Render for LanguageWidget {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgba(0xffffff80))
+                    .text_color(crate::config::text_color_alpha(0x80))
                     .child("No layouts"),
             );
         } else {
@@ -146,11 +147,20 @@ impl Render for LanguageWidget {
                 let flag = layout_name_to_flag(name);
 
                 let (circle_bg, border_color) = if is_blocked {
-                    (crate::config::color_alpha(crate::config::ColorKey::Danger, 0x26), crate::config::danger_color())
+                    (
+                        crate::config::color_alpha(ColorKey::Danger, 0x26),
+                        crate::config::danger_color(),
+                    )
                 } else if is_active {
-                    (crate::config::color_alpha(crate::config::ColorKey::Success, 0x26), crate::config::success_color())
+                    (
+                        crate::config::color_alpha(ColorKey::Success, 0x26),
+                        crate::config::success_color(),
+                    )
                 } else {
-                    (rgba(0xffffff18), rgba(0xffffff33))
+                    (
+                        crate::config::text_color_alpha(0x18),
+                        crate::config::text_color_alpha(0x33),
+                    )
                 };
 
                 row = row.child(
@@ -171,11 +181,11 @@ impl Render for LanguageWidget {
                             el.cursor_pointer()
                                 .hover(|s| {
                                     s.bg(if is_blocked {
-                                        crate::config::color_alpha(crate::config::ColorKey::Danger, 0x40)
+                                        crate::config::color_alpha(ColorKey::Danger, 0x40)
                                     } else if is_active {
-                                        crate::config::color_alpha(crate::config::ColorKey::Success, 0x38)
+                                        crate::config::color_alpha(ColorKey::Success, 0x38)
                                     } else {
-                                        rgba(0xffffff28)
+                                        crate::config::text_color_alpha(0x28)
                                     })
                                 })
                                 .on_mouse_down(
@@ -191,27 +201,14 @@ impl Render for LanguageWidget {
             }
         }
 
-        let body = PopupLifecycle::attach_swipe_handlers(
-            self.popup
-                .corners
-                .apply_bottom_rounding(
-                    div()
-                        .id("language-widget-root")
-                        .w_full()
-                        .h_full()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .p(px(LANGUAGE_PADDING)),
-                )
-                .bg(crate::config::theme_color())
-                .text_color(crate::config::text_color()),
-            cx,
-            |w| &mut w.popup,
-        )
-        .child(row);
+        let body = self
+            .popup
+            .panel_body("language-widget-root", cx)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .p(px(LANGUAGE_PADDING))
+            .child(row);
 
         self.popup.wrap_panel("language-widget", widget_height, body)
     }

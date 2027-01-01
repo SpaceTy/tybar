@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.tybar_cast
+Exec=/usr/lib/tybar-cast
+SystemdService=tybar-cast.service
