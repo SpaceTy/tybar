@@ -14,7 +14,7 @@ pub enum SystemBusEvent {
         connected: bool,
         signal: Option<u32>,
     },
-    BluetoothPowered(bool),
+    BluetoothChanged,
 }
 
 pub fn read_local_clock() -> String {
@@ -94,8 +94,8 @@ async fn run_system_bus_loop(
     // Initial BlueZ adapter power snapshot
     let adapter_path = bt_adapter_path.unwrap_or_else(|| "/org/bluez/hci0".to_string());
     let mut last_bt = query_bt_powered(&conn, &adapter_path).await;
-    if let Some(powered) = last_bt {
-        let _ = tx.unbounded_send(SystemBusEvent::BluetoothPowered(powered));
+    if last_bt.is_some() {
+        let _ = tx.unbounded_send(SystemBusEvent::BluetoothChanged);
     }
 
     // Subscribe to NetworkManager PropertiesChanged (connection changes + AP strength changes)
@@ -116,6 +116,16 @@ async fn run_system_bus_loop(
         .arg(0, "org.bluez.Adapter1")?
         .build();
     let mut bt_stream = MessageStream::for_match_rule(bt_rule, &conn, Some(16)).await?;
+
+    // Subscribe to BlueZ Device1 PropertiesChanged (connection, name, etc.)
+    let bt_device_rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.bluez")?
+        .interface("org.freedesktop.DBus.Properties")?
+        .member("PropertiesChanged")?
+        .arg(0, "org.bluez.Device1")?
+        .build();
+    let mut bt_device_stream = MessageStream::for_match_rule(bt_device_rule, &conn, Some(32)).await?;
 
     let mut nm_refresh_pending = false;
     let debounce = tokio::time::sleep(Duration::from_secs(3600));
@@ -198,10 +208,28 @@ async fn run_system_bus_loop(
                         if let Ok(powered) = bool::try_from(val.try_clone().unwrap_or_else(|_| OwnedValue::from(false))) {
                             if last_bt != Some(powered) {
                                 last_bt = Some(powered);
-                                if tx.unbounded_send(SystemBusEvent::BluetoothPowered(powered)).is_err() {
+                                if tx.unbounded_send(SystemBusEvent::BluetoothChanged).is_err() {
                                     break;
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            maybe_msg = bt_device_stream.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                if let Ok((_iface, changed, _invalidated)) = msg
+                    .body()
+                    .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                {
+                    if changed.contains_key("Connected")
+                        || changed.contains_key("Name")
+                        || changed.contains_key("Alias")
+                    {
+                        if tx.unbounded_send(SystemBusEvent::BluetoothChanged).is_err() {
+                            break;
                         }
                     }
                 }

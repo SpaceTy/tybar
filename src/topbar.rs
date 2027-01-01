@@ -169,6 +169,17 @@ struct BarState {
     tray_items: Vec<TrayItem>,
 }
 
+fn bluetooth_status_label(powered: bool, devices: &[crate::bluetooth::BluetoothDevice]) -> String {
+    if !powered {
+        return "off".to_string();
+    }
+    devices
+        .iter()
+        .find(|device| device.connected && !device.name.is_empty())
+        .map(|device| device.name.clone())
+        .unwrap_or_else(|| "on".to_string())
+}
+
 pub struct TopBar {
     state: BarState,
     hardware_expanded: bool,
@@ -232,6 +243,7 @@ impl TopBar {
             .lock()
             .ok()
             .map(|s| s.adapter_object_path());
+        let bt_status_service = bluetooth_service.clone();
 
         let this = Self {
             state: BarState {
@@ -668,34 +680,53 @@ impl TopBar {
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
                 while let Some(event) = sys_rx.next().await {
-                    let ok = this
-                        .update(cx, |this, cx| match event {
-                            crate::sysmon::SystemBusEvent::Network {
-                                name,
-                                connected,
-                                signal,
-                            } => {
-                                if this.state.network != name
-                                    || this.state.network_connected != connected
-                                    || this.state.network_signal != signal
-                                {
-                                    this.state.network = name;
-                                    this.state.network_connected = connected;
-                                    this.state.network_signal = signal;
-                                    cx.notify();
-                                }
+                    match event {
+                        crate::sysmon::SystemBusEvent::Network {
+                            name,
+                            connected,
+                            signal,
+                        } => {
+                            let ok = this
+                                .update(cx, |this, cx| {
+                                    if this.state.network != name
+                                        || this.state.network_connected != connected
+                                        || this.state.network_signal != signal
+                                    {
+                                        this.state.network = name;
+                                        this.state.network_connected = connected;
+                                        this.state.network_signal = signal;
+                                        cx.notify();
+                                    }
+                                })
+                                .is_ok();
+                            if !ok {
+                                break;
                             }
-                            crate::sysmon::SystemBusEvent::BluetoothPowered(powered) => {
-                                let next = if powered { "on" } else { "off" };
-                                if this.state.bt_status != next {
-                                    this.state.bt_status = next.to_string();
-                                    cx.notify();
-                                }
+                        }
+                        crate::sysmon::SystemBusEvent::BluetoothChanged => {
+                            let service = bt_status_service.clone();
+                            let (powered, devices) = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    match service.lock() {
+                                        Ok(service) => (service.is_powered(), service.get_devices()),
+                                        Err(_) => (false, Vec::new()),
+                                    }
+                                })
+                                .await;
+                            let next = bluetooth_status_label(powered, &devices);
+                            let ok = this
+                                .update(cx, |this, cx| {
+                                    if this.state.bt_status != next {
+                                        this.state.bt_status = next;
+                                        cx.notify();
+                                    }
+                                })
+                                .is_ok();
+                            if !ok {
+                                break;
                             }
-                        })
-                        .is_ok();
-                    if !ok {
-                        break;
+                        }
                     }
                 }
             })
