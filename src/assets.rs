@@ -69,6 +69,7 @@ impl AssetSource for Assets {
             "icons/arch.svg" => Some(include_bytes!("../assets/icons/arch.svg").as_slice()),
             "icons/apps.svg" => Some(include_bytes!("../assets/icons/apps.svg").as_slice()),
             "icons/quickfiles.svg" => Some(include_bytes!("../assets/icons/quickfiles.svg").as_slice()),
+            "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg").as_slice()),
             "icons/clipboard.svg" => Some(include_bytes!("../assets/icons/clipboard.svg").as_slice()),
             "icons/download.svg" => Some(include_bytes!("../assets/icons/download.svg").as_slice()),
             "icons/terminal.svg" => Some(include_bytes!("../assets/icons/terminal.svg").as_slice()),

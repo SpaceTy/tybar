@@ -27,6 +27,7 @@ const SUB_FONT: f32 = 11.;
 const NEW_DOWNLOAD_HIGHLIGHT_DURATION: Duration = Duration::from_secs(4);
 const SELECTION_ANIM_DURATION: Duration = Duration::from_millis(260);
 const NEW_STAR_WIDTH: f32 = 16.;
+const FOLDER_BUTTON_WIDTH: f32 = 20.;
 const UNDERLINE_HEIGHT: f32 = 2.;
 
 fn relative_time(date: SystemTime, now: SystemTime) -> String {
@@ -532,7 +533,7 @@ impl Listing {
                     + if self.browse {
                         0.
                     } else {
-                        ENTRY_GAP + NEW_STAR_WIDTH
+                        ENTRY_GAP + NEW_STAR_WIDTH + ENTRY_GAP + FOLDER_BUTTON_WIDTH
                     }
                     + 2. * ROW_PAD_X
                     + 2. * PAD
@@ -1344,6 +1345,47 @@ impl Render for Quickfiles {
                     ))
                     .into_any_element()
             });
+            let open_folder_path = e.path.clone();
+            let folder_button: Option<gpui::AnyElement> = (!self.browse).then(|| {
+                div()
+                    .id(("open-folder", i))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(FOLDER_BUTTON_WIDTH))
+                    .h(px(FOLDER_BUTTON_WIDTH))
+                    .flex_none()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(crate::config::accent_color())
+                    .hover(|d| d.bg(crate::config::text_color_alpha(0x1a)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        let open_path = open_folder_path.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let dir = open_path
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or(open_path);
+                                let _ = std::process::Command::new("xdg-open")
+                                    .arg(dir)
+                                    .status();
+                            })
+                            .detach();
+                        s.start_close(w, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/folder.svg")
+                            .size(px(14.))
+                            .text_color(crate::config::accent_color()),
+                    )
+                    .into_any_element()
+            });
             let entry = row()
                 .id(("entry", i))
                 .when(!self.browse, |d| d.h(px(RECENT_ROW)))
@@ -1352,6 +1394,7 @@ impl Render for Quickfiles {
                 .child(text)
                 .when_some(downloading_indicator, |d, ind| d.child(ind))
                 .when_some(new_star, |d, star| d.child(star))
+                .when_some(folder_button, |d, button| d.child(button))
                 .when(underline > 0.001, |d| {
                     d.child(
                         div()
