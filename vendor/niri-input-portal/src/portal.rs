@@ -818,6 +818,7 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
+    #[allow(dead_code)]
     pub fn new(state: State) -> Self {
         Self { state }
     }

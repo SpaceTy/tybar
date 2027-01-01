@@ -99,6 +99,7 @@ pub struct ClipboardState {
 }
 
 impl ClipboardState {
+    #[allow(dead_code)]
     pub fn bind<D>(globals: &GlobalList, qh: &QueueHandle<D>) -> Result<Self, BindError>
     where
         D: Dispatch<ExtDataControlManagerV1, ClipboardGlobal> + 'static,
