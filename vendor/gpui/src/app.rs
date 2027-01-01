@@ -3265,6 +3265,11 @@ impl App {
         self.active_drag.is_some()
     }
 
+    /// Is there an internal drag or a native drag owned by the platform?
+    pub fn has_active_or_platform_drag(&self) -> bool {
+        self.active_drag.is_some() || self.platform_owned_drag.is_some()
+    }
+
     /// Gets the cursor style of the currently active drag operation.
     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
         self.active_drag.as_ref().and_then(|drag| drag.cursor_style)

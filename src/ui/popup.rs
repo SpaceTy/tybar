@@ -334,6 +334,33 @@ impl PopupLifecycle {
             if !popup.was_active || !popup.close_on_unfocus {
                 return;
             }
+            if cx.has_active_or_platform_drag() {
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let should_stop = match this.update_in(cx, |this, window, cx| {
+                            if window.is_window_active() {
+                                return true;
+                            }
+                            if cx.has_active_or_platform_drag() {
+                                return false;
+                            }
+                            get_popup(this).start_close(window, cx);
+                            true
+                        }) {
+                            Ok(stop) => stop,
+                            Err(_) => true,
+                        };
+                        if should_stop {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                return;
+            }
             if !popup.mouse_down {
                 popup.start_close(window, cx);
                 return;
@@ -410,11 +437,15 @@ impl PopupLifecycle {
 
     /// Updates live 1:1 swipe-up-to-close tracking; notifies `cx` if the gesture is active.
     pub fn on_pointer_move<T: 'static + gpui::Render>(
-        &self,
+        &mut self,
         event: &MouseMoveEvent,
         widget_height: f32,
         cx: &mut Context<T>,
     ) {
+        if cx.has_active_or_platform_drag() {
+            self.swipe_ignore = true;
+            return;
+        }
         if !self.mouse_down || self.swipe_ignore || event.pressed_button != Some(MouseButton::Left)
         {
             return;
@@ -439,7 +470,7 @@ impl PopupLifecycle {
             self.swipe_ignore = false;
             return;
         };
-        let ignored = self.swipe_ignore;
+        let ignored = self.swipe_ignore || cx.has_active_or_platform_drag();
         self.swipe_ignore = false;
         if ignored {
             return;

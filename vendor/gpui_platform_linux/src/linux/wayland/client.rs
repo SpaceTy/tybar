@@ -703,6 +703,9 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
+        if std::env::var_os("TYBAR_DND_DEBUG").is_some() {
+            eprintln!("[dnd] requesting Wayland file drag");
+        }
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag {
@@ -3242,6 +3245,9 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
+        if matches!(kind, DataSourceKind::Drag) && std::env::var_os("TYBAR_DND_DEBUG").is_some() {
+            eprintln!("[dnd] source event: {event:?}");
+        }
         match (kind, event) {
             (DataSourceKind::Clipboard, wl_data_source::Event::Send { mime_type, fd }) => {
                 state.clipboard.send(mime_type, fd);

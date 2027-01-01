@@ -2182,6 +2182,10 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn start_external_drag_inside_window(&self) -> bool {
+        matches!(self.borrow().surface_state, WaylandSurfaceState::LayerShell(_))
+    }
+
     fn can_start_external_drag(&self) -> bool {
         true
     }

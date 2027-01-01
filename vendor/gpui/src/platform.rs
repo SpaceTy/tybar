@@ -1470,6 +1470,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn request_decorations(&self, _decorations: WindowDecorations) {}
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
+    fn start_external_drag_inside_window(&self) -> bool {
+        false
+    }
     fn can_start_external_drag(&self) -> bool {
         false
     }

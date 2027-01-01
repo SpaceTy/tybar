@@ -6783,14 +6783,26 @@ impl Window {
     }
 
     fn promote_external_drag_to_platform(&mut self, event: &PlatformInput, cx: &mut App) {
-        let PlatformInput::MouseMove(mouse_move) = event else {
-            return;
-        };
-        if mouse_move.pressed_button != Some(MouseButton::Left) {
-            return;
-        }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
-            return;
+        match event {
+            PlatformInput::MouseMove(mouse_move) => {
+                if mouse_move.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                // Layer surfaces need the original pointer grab to start native DnD.
+                if !self.platform_window.start_external_drag_inside_window()
+                    && Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position)
+                {
+                    return;
+                }
+            }
+            // Wayland stops delivering pointer motion once the pointer leaves the surface, so
+            // exiting the window is the only signal that the drag has left the viewport.
+            PlatformInput::MouseExited(mouse_exited) => {
+                if mouse_exited.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+            }
+            _ => return,
         }
         if !self.platform_window.can_start_external_drag() {
             return;
